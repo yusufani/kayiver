@@ -346,8 +346,8 @@
     </div>
 
     <div class="cta-row">
-      <a class="btn btn-primary" href="https://github.com/yusufani/kayiver/releases/latest/download/Kayiver-macos-arm64.zip">Download for macOS</a>
-      <a class="btn btn-primary" href="https://github.com/yusufani/kayiver/releases/latest/download/kayiver-windows-x64.exe">Download for Windows</a>
+      <a class="btn btn-primary" href="https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/Kayiver-macos-arm64.dmg">Download for macOS</a>
+      <a class="btn btn-primary" href="https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/kayiver-windows-x64.exe">Download for Windows</a>
       <a class="btn btn-ghost" href="https://github.com/yusufani/kayiver">GitHub</a>
       <a class="btn btn-ghost" href="#quickstart">60-second setup</a>
       <span class="hint mono">macOS ✓ &nbsp;Windows 10/11 ✓ &nbsp;Android (tablet) ✓</span>
@@ -451,20 +451,15 @@
 <section id="quickstart">
   <div class="wrap">
     <p class="eyebrow reveal">Quick start</p>
-    <h2 class="reveal">Paired in one PIN.<br>Running in one minute.</h2>
+    <h2 class="reveal">Pair your Mac and Windows PC</h2>
     <div class="grid" style="grid-template-columns: 1fr; max-width: 720px;">
-      <pre class="reveal"><span class="c"># machine with the keyboard &amp; mouse</span>
-<span class="p">$</span> kayiver pair          <span class="c"># shows a 6-digit PIN + IP</span>
-
-<span class="c"># the other machine</span>
-<span class="p">$</span> kayiver join 192.168.0.11
-<span class="p">$</span> kayiver run           <span class="c"># both sides</span>
-
-<span class="c"># drag your screens to match your desk (live, no restart)</span>
-<span class="p">$</span> kayiver ui
-
-<span class="c"># survive reboots</span>
-<span class="p">$</span> kayiver autostart enable</pre>
+      <ol class="lede reveal">
+        <li>Open Kayıver on both computers and grant the requested macOS permissions.</li>
+        <li>On the Mac, open the layout editor, choose <strong>+ Device</strong>, and generate a six-digit PIN.</li>
+        <li>On Windows, open the layout editor and choose <strong>+ Device</strong>. Select the Mac or enter the address it shows, then enter the PIN and choose <strong>Join</strong>.</li>
+        <li>Arrange the screens in the layout editor and save.</li>
+      </ol>
+      <p class="lede reveal"><a href="https://github.com/yusufani/kayiver/blob/main/docs/FIRST-RUN.md">Read the first-run guide and troubleshoot discovery</a></p>
       <p class="lede reveal" style="margin:0">Pairing is SPAKE2 with a one-time PIN; sessions are Noise
         <span class="mono">NNpsk0</span> end-to-end encrypted. Nothing ever leaves your LAN.</p>
     </div>

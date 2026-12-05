@@ -55,16 +55,15 @@ cursor.
 
 ## Download
 
-Get the current **[0.3.17-dev prerelease](https://github.com/yusufani/kayiver/releases/tag/v0.3.17-dev)**:
+Get the current **[0.3.18-dev prerelease](https://github.com/yusufani/kayiver/releases/tag/v0.3.18-dev)**:
 
-- **[macOS (Apple silicon) — DMG](https://github.com/yusufani/kayiver/releases/download/v0.3.17-dev/Kayiver-macos-arm64.dmg):** open the image and drag Kayıver into Applications. The app uses the existing self-signed identity and is not notarized; first launch may require macOS approval.
-- **[Windows 10/11 (x64) — EXE](https://github.com/yusufani/kayiver/releases/download/v0.3.17-dev/kayiver-windows-x64.exe):** an unsigned development build. The exact published file must pass Defender; its verification report is attached to the release. This is a point-in-time scan, not a universal safety or SmartScreen guarantee. Do not bypass antivirus alerts.
-- **[macOS ZIP](https://github.com/yusufani/kayiver/releases/download/v0.3.17-dev/Kayiver-macos-arm64.zip)** · **[SHA-256 checksums](https://github.com/yusufani/kayiver/releases/download/v0.3.17-dev/SHA256SUMS)** · **[Windows verification](https://github.com/yusufani/kayiver/releases/download/v0.3.17-dev/windows-verification.json)**
+- **[macOS (Apple silicon) — DMG](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/Kayiver-macos-arm64.dmg):** open the image and drag Kayıver into Applications. The app uses the existing self-signed identity and is not notarized; first launch may require macOS approval.
+- **[Windows 10/11 (x64) — EXE](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/kayiver-windows-x64.exe):** an unsigned development build. The exact published file must pass Defender; its verification report is attached to the release. This is a point-in-time scan, not a universal safety or SmartScreen guarantee. Do not bypass antivirus alerts.
+- **[macOS ZIP](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/Kayiver-macos-arm64.zip)** · **[SHA-256 checksums](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/SHA256SUMS)** · **[Windows verification](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/windows-verification.json)**
 
-This update repairs stale macOS modifier state before remote key and wheel
-input, including a missed Shift release. Protocol 18 is unchanged and is
-compatible with 0.3.16-dev. Preserve your existing pairing configuration.
-See [release notes](docs/RELEASE-0.3.17.md) for validation and limitations.
+See the [first-run guide](docs/FIRST-RUN.md) for pairing a Mac and Windows
+PC without a terminal, including what to do when the Mac does not appear.
+See the [release notes](docs/RELEASE-0.3.18.md) for this update.
 
 Or build from source:
 

@@ -1555,7 +1555,7 @@ function renderAddTile(open) {
       const d = await r.json();
       pinStatus.style.display = 'block';
       pinStatus.innerHTML = (lang === 'en' ? 'PIN: <b style="font-size:15px;letter-spacing:2px;color:var(--text)">' : 'PIN Kodu: <b style="font-size:15px;letter-spacing:2px;color:var(--text)">') +
-        d.code + '</b><br>IP: <code>' + (d.ip || '?') + '</code> · ' + (lang === 'en' ? 'waiting for peer…' : 'karşı makine bekleniyor…');
+        d.code + '</b><br>IP: <code>' + (d.ip ? d.ip + ':' + d.port : '?') + '</code> · ' + (lang === 'en' ? 'waiting for peer…' : 'karşı makine bekleniyor…');
       const pollPair = async () => {
         if (addTile.style.display === 'none') return;
         try {
@@ -1611,19 +1611,42 @@ function renderAddTile(open) {
   const joinRow = document.createElement('div');
   joinRow.style.cssText = 'display:flex;gap:6px;align-items:center;';
   joinRow.append(ipInp, codeInp, joinBtn);
-  joinBox.append(joinLbl, discRow, joinRow);
+  const scanBtn = document.createElement('button');
+  scanBtn.className = 'dock-btn';
+  scanBtn.textContent = lang === 'en' ? 'Scan local network' : 'Yerel ağı tara';
+  const scanStatus = document.createElement('div');
+  scanStatus.style.cssText = 'font-size:11px;color:var(--muted);line-height:1.45;';
+  scanStatus.setAttribute('role', 'status');
+  joinBox.append(joinLbl, scanBtn, discRow, scanStatus, joinRow);
 
-  // Auto-discover advertising hosts on LAN via mDNS
-  fetch('/api/pair/discover').then(r => r.json()).then(d => {
-    for (const h of (d.hosts || [])) {
-      const b = document.createElement('button');
-      b.className = 'dock-btn';
-      b.style.cssText = 'font-size:10.5px;padding:3px 7px;';
-      b.textContent = h.name + ' (' + h.ip + ')';
-      b.onclick = () => { ipInp.value = h.ip; codeInp.focus(); };
-      discRow.appendChild(b);
+  const manualAddressHint = lang === 'en'
+    ? 'Generate a PIN on the other computer, then enter the address it shows below.'
+    : 'Diğer bilgisayarda PIN oluştur, ardından orada gösterilen adresi aşağıya yaz.';
+  async function scanHosts() {
+    scanBtn.disabled = true;
+    discRow.replaceChildren();
+    scanStatus.textContent = lang === 'en' ? 'Scanning…' : 'Aranıyor…';
+    try {
+      const response = await fetch('/api/pair/discover');
+      if (!response.ok) throw new Error('Discovery failed');
+      const { hosts } = await response.json();
+      for (const host of hosts) {
+        const button = document.createElement('button');
+        button.className = 'dock-btn';
+        button.style.cssText = 'font-size:10.5px;padding:3px 7px;';
+        button.textContent = host.name + ' (' + host.addr + ')';
+        button.onclick = () => { ipInp.value = host.addr; codeInp.focus(); };
+        discRow.appendChild(button);
+      }
+      scanStatus.textContent = hosts.length ? '' : manualAddressHint;
+    } catch (_) {
+      scanStatus.textContent = manualAddressHint;
+    } finally {
+      scanBtn.disabled = false;
     }
-  }).catch(() => {});
+  }
+  scanBtn.onclick = scanHosts;
+  scanHosts();
 
   // --- Section 2: Android Tablet ---
   const title = document.createElement('div');
