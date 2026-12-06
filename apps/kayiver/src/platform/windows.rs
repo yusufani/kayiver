@@ -446,59 +446,95 @@ pub fn monitors() -> Vec<Rect> {
     }
 }
 
-/// Built-in (laptop) panel flags, same order as `monitors()`. A display is
-/// built-in when its connection (output technology) is internal / embedded
-/// DisplayPort / embedded UDI, read from the display-config API.
-pub fn builtin_flags() -> Vec<bool> {
+pub fn monitor_details() -> Vec<kayiver_core::proto::MonitorDetails> {
+    let active = active_display_paths();
+    attached_displays().into_iter().map(|(adapter, rect)| {
+        let mut matches = active.iter().filter(|path| path.adapter.eq_ignore_ascii_case(&adapter));
+        let path = matches.next().filter(|_| matches.next().is_none());
+        kayiver_core::proto::MonitorDetails {
+            rect,
+            name: path.and_then(|path| path.name.clone()),
+            pixel_size: Some((rect.w as u32, rect.h as u32)),
+            refresh_hz: path.and_then(|path| path.refresh_hz),
+        }
+    }).collect()
+}
+
+struct DisplayPath {
+    adapter: String,
+    internal: bool,
+    name: Option<String>,
+    refresh_hz: Option<f64>,
+}
+
+fn active_display_paths() -> Vec<DisplayPath> {
     use windows::Win32::Devices::Display::{
         DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig,
-        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
-        DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
-        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
+        DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+        DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_PATH_INFO,
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
     };
-    // (GDI device name, internal?) for each active path.
-    let mut internal: Vec<(String, bool)> = Vec::new();
+
+    let mut result = Vec::new();
     unsafe {
         let (mut np, mut nm) = (0u32, 0u32);
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_ok() {
-            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
-            let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
-            if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None)
-                .is_ok()
-            {
-                for path in paths.iter().take(np as usize) {
-                    let mut src = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                            size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                            adapterId: path.sourceInfo.adapterId,
-                            id: path.sourceInfo.id,
-                        },
-                        ..Default::default()
-                    };
-                    if DisplayConfigGetDeviceInfo(&mut src.header) != 0 {
-                        continue;
-                    }
-                    let n = src.viewGdiDeviceName.iter().position(|&c| c == 0).unwrap_or(src.viewGdiDeviceName.len());
-                    let name = String::from_utf16_lossy(&src.viewGdiDeviceName[..n]);
-                    let tech = path.targetInfo.outputTechnology;
-                    let is_internal = tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
-                        || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
-                        || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED;
-                    internal.push((name, is_internal));
-                }
-            }
+        if !GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_ok() {
+            return result;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if !QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_ok() {
+            return result;
+        }
+        for path in paths.into_iter().take(np as usize) {
+            let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                    adapterId: path.sourceInfo.adapterId,
+                    id: path.sourceInfo.id,
+                },
+                ..Default::default()
+            };
+            if DisplayConfigGetDeviceInfo(&mut source.header) != 0 { continue; }
+            let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME {
+                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
+                    size: std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32,
+                    adapterId: path.targetInfo.adapterId,
+                    id: path.targetInfo.id,
+                },
+                ..Default::default()
+            };
+            let name = (DisplayConfigGetDeviceInfo(&mut target.header) == 0)
+                .then(|| String::from_utf16_lossy(&target.monitorFriendlyDeviceName).trim_end_matches(char::from(0)).to_owned())
+                .filter(|name| !name.is_empty());
+            let tech = path.targetInfo.outputTechnology;
+            let refresh = path.targetInfo.refreshRate;
+            result.push(DisplayPath {
+                adapter: String::from_utf16_lossy(&source.viewGdiDeviceName).trim_end_matches(char::from(0)).to_owned(),
+                internal: tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+                    || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED
+                    || tech == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
+                name,
+                refresh_hz: (refresh.Denominator > 0 && refresh.Numerator > 0)
+                    .then(|| f64::from(refresh.Numerator) / f64::from(refresh.Denominator)),
+            });
         }
     }
+    result
+}
+
+/// Built-in (laptop) panel flags in the same order as `monitors()`.
+pub fn builtin_flags() -> Vec<bool> {
+    let active = active_display_paths();
     let attached = attached_displays();
-    if attached.is_empty() {
-        return vec![false];
-    }
-    attached
-        .iter()
-        .map(|(name, _)| internal.iter().any(|(n, i)| *i && n.eq_ignore_ascii_case(name)))
-        .collect()
+    if attached.is_empty() { return vec![false]; }
+    attached.iter().map(|(adapter, _)| {
+        active.iter().any(|path| path.internal && path.adapter.eq_ignore_ascii_case(adapter))
+    }).collect()
 }
 
 /// Make the process per-monitor DPI aware, so `GetSystemMetrics`,
@@ -525,7 +561,7 @@ pub fn init() {
 /// (or was left) there is invisible and unreachable: the cursor cannot even
 /// go get it, because the whole point of the block is that the cursor skips
 /// that rect. Returns how many windows were rescued.
-pub fn rescue_windows_off(blocked: Rect) -> usize {
+pub fn rescue_windows_off(blocked: &[Rect]) -> usize {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -535,12 +571,13 @@ pub fn rescue_windows_off(blocked: Rect) -> usize {
     };
 
     // Somewhere to put them: any attached monitor that is not the hidden one.
-    let Some(target) = monitors().into_iter().find(|m| !rects_overlap_mostly(*m, blocked)) else {
+    if blocked.is_empty() { return 0; }
+    let Some(target) = monitors().into_iter().find(|m| !blocked.iter().any(|b| rects_overlap_mostly(*m, *b))) else {
         return 0;
     };
 
-    struct Ctx {
-        blocked: Rect,
+    struct Ctx<'a> {
+        blocked: &'a [Rect],
         target: Rect,
         moved: usize,
     }
@@ -570,7 +607,7 @@ pub fn rescue_windows_off(blocked: Rect) -> usize {
             if win.w <= 0 || win.h <= 0 {
                 return true.into();
             }
-            let Some(to) = kayiver_core::layout::relocate_off(win, ctx.blocked, ctx.target) else {
+            let Some(to) = ctx.blocked.iter().find_map(|b| kayiver_core::layout::relocate_off(win, *b, ctx.target)) else {
                 return true.into();
             };
             // A maximized window ignores a plain move: restore it, move it,
@@ -930,9 +967,9 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         if super::route_motion(&state.ctl,&state.tx,point,dx,dy) {
             if state.ctl.forwarding.load(Ordering::SeqCst) {
                 if !forwarding {
-                    let blocked=*state.ctl.blocked.read().unwrap();
+                    let blocked=state.ctl.blocked.read().unwrap();
                     let screens=monitors();
-                    let r=screens.iter().find(|r|Some(**r)!=blocked).copied().unwrap_or(state.ctl.bounds());
+                    let r=screens.iter().find(|r| !blocked.contains(r)).copied().unwrap_or(state.ctl.bounds());
                     *state.park.lock().unwrap()=(r.x+r.w/2,r.y+r.h/2);
                 }
                 let park=*state.park.lock().unwrap();
@@ -1699,10 +1736,13 @@ fn editor_window() -> Option<windows::Win32::Foundation::HWND> {
 }
 pub fn editor_screens() -> Vec<Rect> {
     let cfg=kayiver_core::config::Config::load_or_init().ok();
-    let blocked=cfg.as_ref().and_then(|c| if c.shared_monitor.last_owner.as_deref().is_some_and(|o|o!=c.name) {
-        super::resolve_shared_local(&c.shared_monitor).map(|(_,r)|r)
-    } else {None});
-    monitors().into_iter().filter(|r|blocked.is_none_or(|b|!rects_overlap_mostly(*r,b))).collect()
+    let blocked: Vec<_> = cfg.as_ref().into_iter()
+        .filter(|c| c.shared_monitor.last_owner.as_deref().is_some_and(|o| o != c.name))
+        .flat_map(|c| c.shared_panels())
+        .filter_map(|panel| super::resolve_shared_local(panel).map(|(_, r)| r))
+        .collect();
+    monitors().into_iter().filter(|r| !blocked.iter().any(|b| rects_overlap_mostly(*r, *b))).collect()
+
 }
 pub fn editor_status()->serde_json::Value {
     use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible,IsIconic,GetWindowRect};

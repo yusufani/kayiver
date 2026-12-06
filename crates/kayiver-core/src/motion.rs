@@ -498,6 +498,15 @@ impl Topology {
         panel: Option<&SharedPanel>,
         links: &[(String, Edge, String)],
     ) -> Self {
+        Self::compile_panels(revision, desks, panel.into_iter(), links)
+    }
+
+    pub fn compile_panels<'a>(
+        revision: u64,
+        desks: &[Desk],
+        panels: impl IntoIterator<Item = &'a SharedPanel>,
+        links: &[(String, Edge, String)],
+    ) -> Self {
         let mut all: Vec<Surface> = desks
             .iter()
             .flat_map(|d| {
@@ -517,96 +526,65 @@ impl Topology {
                 && ids.iter().filter(|id| **id == s.id).count() == 1
         });
         all.sort_by(|a, b| a.id.cmp(&b.id));
-        let aliases = panel.and_then(|p| {
-            Some((
-                all.iter().find(|s| s.id == p.a)?,
-                all.iter().find(|s| s.id == p.b)?,
-                &p.owner,
-            ))
-        });
-        let hidden = aliases.map(|(a, b, owner)| {
-            if a.machine == *owner {
-                b.id.as_str()
-            } else {
-                a.id.as_str()
+        let mut aliases = Vec::new();
+        for panel in panels {
+            let (Some(a), Some(b)) = (
+                all.iter().find(|s| s.id == panel.a),
+                all.iter().find(|s| s.id == panel.b),
+            ) else {
+                continue;
+            };
+            if a.machine == b.machine || aliases.iter().any(|(hidden, visible): &(&Surface, &Surface)| {
+                [hidden.id.as_str(), visible.id.as_str()].contains(&a.id.as_str())
+                    || [hidden.id.as_str(), visible.id.as_str()].contains(&b.id.as_str())
+            }) {
+                continue;
             }
-        });
+            if a.machine == panel.owner {
+                aliases.push((b, a));
+            } else if b.machine == panel.owner {
+                aliases.push((a, b));
+            }
+        }
         let mut t = Topology {
             revision,
-            surfaces: all
-                .iter()
-                .filter(|s| Some(s.id.as_str()) != hidden)
+            surfaces: all.iter()
+                .filter(|screen| !aliases.iter().any(|(hidden, _)| hidden.id == screen.id))
                 .cloned()
                 .collect(),
             seams: vec![],
         };
-        let ids: Vec<_> = t
-            .surfaces
-            .iter()
-            .map(|s| (s.id.clone(), s.machine.clone()))
-            .collect();
-        for (a, am) in &ids {
-            for (b, bm) in &ids {
-                if a != b && am == bm {
-                    t.connect_neighbours(a, b);
+        // First connect every desk in its native geometry, including screens
+        // with hidden copies. Project both endpoints when adjacent screens are
+        // both shared, so no transition can end on a hidden surface.
+        let mut native = Topology { revision, surfaces: all.clone(), seams: vec![] };
+        for a in &all {
+            for b in &all {
+                if a.id != b.id && a.machine == b.machine {
+                    native.connect_neighbours(&a.id, &b.id);
                 }
             }
         }
-        if let Some((a, b, owner)) = aliases {
-            let (visible, blocked) = if a.machine == *owner { (a, b) } else { (b, a) };
-            for n in all
-                .iter()
-                .filter(|s| s.machine == blocked.machine && s.id != blocked.id)
-            {
-                let mut probe = Topology {
-                    revision,
-                    surfaces: vec![n.clone(), blocked.clone()],
-                    seams: vec![],
-                };
-                probe.connect_neighbours(&n.id, &blocked.id);
-                for seam in probe.seams {
-                    let (source_origin, source_size, target_origin, target_size) = match seam.edge {
-                        Edge::Left | Edge::Right => (
-                            blocked.rect.y,
-                            blocked.rect.h,
-                            visible.rect.y,
-                            visible.rect.h,
-                        ),
-                        _ => (
-                            blocked.rect.x,
-                            blocked.rect.w,
-                            visible.rect.x,
-                            visible.rect.w,
-                        ),
-                    };
-                    let map = |v: f64| {
-                        target_origin as f64
-                            + (v - source_origin as f64) * target_size as f64
-                                / source_size.max(1) as f64
-                    };
-                    let start = map(seam.start);
-                    let end = map(seam.end);
-                    t.connect(
-                        &n.id,
-                        seam.edge,
-                        seam.start,
-                        seam.end,
-                        &visible.id,
-                        seam.entry,
-                        start,
-                        end,
-                    );
-                    t.connect(
-                        &visible.id,
-                        seam.entry,
-                        start,
-                        end,
-                        &n.id,
-                        seam.edge,
-                        seam.start,
-                        seam.end,
-                    );
-                }
+        let endpoint = |id: &str, edge: Edge, start: f64, end: f64| {
+            let Some((hidden, visible)) = aliases.iter().find(|(hidden, _)| hidden.id == id) else {
+                return (native.surface(id).expect("native seam endpoint").id.as_str(), start, end);
+            };
+            let (source_origin, source_size, target_origin, target_size) = match edge {
+                Edge::Left | Edge::Right => (hidden.rect.y, hidden.rect.h, visible.rect.y, visible.rect.h),
+                _ => (hidden.rect.x, hidden.rect.w, visible.rect.x, visible.rect.w),
+            };
+            let map = |v: f64| {
+                target_origin as f64
+                    + (v - source_origin as f64) * target_size as f64 / source_size as f64
+            };
+            (visible.id.as_str(), map(start), map(end))
+        };
+        for seam in &native.seams {
+            let (from, start, end) = endpoint(&seam.from, seam.edge, seam.start, seam.end);
+            let (to, target_start, target_end) =
+                endpoint(&seam.to, seam.entry, seam.target_start, seam.target_end);
+            if from != to {
+                t.connect(from, seam.edge, start, end, to, seam.entry, target_start, target_end);
             }
         }
         // Legacy machine links between shared desktops are superseded by the
@@ -622,7 +600,7 @@ impl Topology {
             if ambiguous(from, *edge, to) || ambiguous(to, edge.opposite(), from) {
                 continue;
             }
-            if aliases.is_some_and(|(a, b, _)| {
+            if aliases.iter().any(|(a, b)| {
                 (a.machine == *from && b.machine == *to) || (b.machine == *from && a.machine == *to)
             }) {
                 continue;

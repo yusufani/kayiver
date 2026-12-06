@@ -61,15 +61,12 @@ unsafe fn geometry<T: Default>(window: Ref, name: &Owned, kind: u32) -> Option<T
     AXValueGetValue(value.0, kind, (&mut out as *mut T).cast()).then_some(out)
 }
 
-pub fn rescue(blocked: Rect) -> usize {
-    if !unsafe { AXIsProcessTrusted() } { return 0; }
-    // Refuse to use a missing/stale panel or another view of the same panel.
+pub fn rescue(blocked: &[Rect]) -> usize {
+    if blocked.is_empty() || !unsafe { AXIsProcessTrusted() } { return 0; }
     let monitors = super::macos::monitors();
-    if !monitors.iter().any(|r| kayiver_core::proto::rects_match(*r, blocked)) { return 0; }
-    let Some(mut target) = monitors.into_iter().find(|r|
-        r.right() <= blocked.x || r.x >= blocked.right()
-            || r.bottom() <= blocked.y || r.y >= blocked.bottom()
-    ) else { return 0 };
+    let Some(mut target) = monitors.iter().find(|m| !blocked.contains(m)).copied() else { return 0 };
+    let blocked: Vec<_> = blocked.iter().filter(|b| monitors.contains(b)).collect();
+    if blocked.is_empty() { return 0; }
     // Keep title bars below the menu bar, without resizing user windows.
     target.y += 32;
     target.h -= 32;
@@ -102,7 +99,7 @@ pub fn rescue(blocked: Rect) -> usize {
                 let Some(s) = geometry::<Size>(win, &size, 2) else { continue };
                 if !p.x.is_finite() || !p.y.is_finite() || !s.w.is_finite() || !s.h.is_finite() || s.w <= 0.0 || s.h <= 0.0 { continue; }
                 let r = Rect { x: p.x.round() as i32, y: p.y.round() as i32, w: s.w.round() as i32, h: s.h.round() as i32 };
-                let Some(to) = relocate_off(r, blocked, target) else { continue };
+                let Some(to) = blocked.iter().find_map(|b| relocate_off(r, **b, target)) else { continue };
                 let point = Point { x: to.x as f64, y: to.y as f64 };
                 let value = Owned(AXValueCreate(1, (&point as *const Point).cast()));
                 if !value.0.is_null() && AXUIElementSetAttributeValue(win, position.0, value.0) == 0 { moved += 1; }

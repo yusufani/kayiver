@@ -55,15 +55,15 @@ cursor.
 
 ## Download
 
-Get the current **[0.3.18-dev prerelease](https://github.com/yusufani/kayiver/releases/tag/v0.3.18-dev)**:
+Get the current **[0.3.19-dev prerelease](https://github.com/yusufani/kayiver/releases/tag/v0.3.19-dev)**:
 
-- **[macOS (Apple silicon) — DMG](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/Kayiver-macos-arm64.dmg):** open the image and drag Kayıver into Applications. The app uses the existing self-signed identity and is not notarized; first launch may require macOS approval.
-- **[Windows 10/11 (x64) — EXE](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/kayiver-windows-x64.exe):** an unsigned development build. The exact published file must pass Defender; its verification report is attached to the release. This is a point-in-time scan, not a universal safety or SmartScreen guarantee. Do not bypass antivirus alerts.
-- **[macOS ZIP](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/Kayiver-macos-arm64.zip)** · **[SHA-256 checksums](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/SHA256SUMS)** · **[Windows verification](https://github.com/yusufani/kayiver/releases/download/v0.3.18-dev/windows-verification.json)**
+- **[macOS (Apple silicon) — DMG](https://github.com/yusufani/kayiver/releases/download/v0.3.19-dev/Kayiver-macos-arm64.dmg):** open the image and drag Kayıver into Applications. The app uses the existing self-signed identity and is not notarized; first launch may require macOS approval.
+- **[Windows 10/11 (x64) — EXE](https://github.com/yusufani/kayiver/releases/download/v0.3.19-dev/kayiver-windows-x64.exe):** an unsigned development build. The exact published file must pass Defender; its verification report is attached to the release. This is a point-in-time scan, not a universal safety or SmartScreen guarantee. Do not bypass antivirus alerts.
+- **[macOS ZIP](https://github.com/yusufani/kayiver/releases/download/v0.3.19-dev/Kayiver-macos-arm64.zip)** · **[SHA-256 checksums](https://github.com/yusufani/kayiver/releases/download/v0.3.19-dev/SHA256SUMS)** · **[Windows verification](https://github.com/yusufani/kayiver/releases/download/v0.3.19-dev/windows-verification.json)**
 
 See the [first-run guide](docs/FIRST-RUN.md) for pairing a Mac and Windows
 PC without a terminal, including what to do when the Mac does not appear.
-See the [release notes](docs/RELEASE-0.3.18.md) for this update.
+See the [release notes](docs/RELEASE-0.3.19.md) for this update.
 
 Or build from source:
 

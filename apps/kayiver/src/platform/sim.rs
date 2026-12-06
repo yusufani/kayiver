@@ -115,7 +115,7 @@ pub fn desktop_bounds() -> Rect {
 
 /// Windows-only: rescuing windows off a hidden monitor is a Win32 window
 /// manager job. Elsewhere the OS keeps its own arrangement, so nothing to do.
-pub fn rescue_windows_off(_blocked: Rect) -> usize {
+pub fn rescue_windows_off(_blocked: &[Rect]) -> usize {
     0
 }
 
@@ -522,7 +522,7 @@ fn handle(cmd: serde_json::Value) -> serde_json::Value {
                     ctl.forwarding.load(Ordering::SeqCst),
                     ctl.driven.load(Ordering::SeqCst),
                     ctl.portals.read().unwrap().iter().map(|e| format!("{e:?}")).collect::<Vec<_>>(),
-                    ctl.blocked.read().unwrap().map(|r| [r.x, r.y, r.w, r.h]),
+                    ctl.blocked.read().unwrap().first().map(|r| [r.x, r.y, r.w, r.h]),
                 ),
                 None => (false, false, Vec::new(), None),
             };
@@ -534,6 +534,7 @@ fn handle(cmd: serde_json::Value) -> serde_json::Value {
                 "driven": driven,
                 "portals": portals,
                 "blocked": blocked,
+                "blocked_panels": w.capture.as_ref().map(|(ctl, _)| ctl.blocked.read().unwrap().clone()).unwrap_or_default(),
                 "passive_notice": w.passive_notice.map(|r| [r.x, r.y, r.w, r.h]),
                 "injected_len": w.injected.len(),
                 "last_warp_driven": w.last_warp_driven,

@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use kayiver_core::config::{Config, Mode, Peer, SharedMonitor};
 use kayiver_core::layout::{point_in, point_on_edge, Edge, Layout, Link};
-use kayiver_core::proto::{InputEvent, Intro, Msg, MouseButton, PROTOCOL_VERSION};
+use kayiver_core::proto::{InputEvent, Intro, Msg, MouseButton, Rect, PROTOCOL_VERSION};
 use kayiver_core::secure;
 use kayiver_core::wire::{read_frame, write_frame};
 use tokio::net::{TcpListener, TcpStream};
@@ -172,15 +172,13 @@ pub fn run(mut cfg: Config) -> Result<()> {
             .spawn(move || {
               ctl.register_maintenance_thread();
               loop {
-                let blocked = *ctl.blocked.read().unwrap();
+                let blocked = ctl.blocked.read().unwrap().clone();
                 let fullscreen=ctl.fullscreen_lock.load(Ordering::Relaxed);
-                if blocked.is_none() && !fullscreen {
+                if blocked.is_empty() && !fullscreen {
                     std::thread::park();
                     continue;
                 }
-                if let Some(b) = blocked {
-                    platform::rescue_windows_off(b);
-                }
+                platform::rescue_windows_off(&blocked);
                 let fs_locked = ctl.fullscreen_lock.load(Ordering::Relaxed)
                     && platform::is_fullscreen_active();
                 ctl.navigation.lock().unwrap().fullscreen_locked = fs_locked;
@@ -327,10 +325,7 @@ async fn host_main(cfg: Config, ctl: Arc<CaptureCtl>, mut cap_rx: UnboundedRecei
     // Re-apply the restored ownership locally right away: if the panel is
     // showing the peer, this desk's copy must be blocked from the first
     // frame, not from whenever the peer happens to connect.
-    if router.shared_owner != router.cfg.name {
-        let sm = router.shared.read().unwrap().clone();
-        router.set_local_block(sm.local_rect);
-    }
+    router.refresh_local_blocks();
 
     // The layout editor rides along with the host process.
     crate::ui::mark_running();
@@ -534,6 +529,15 @@ impl Router {
     /// Switch the shared panel, or ask the machine that arbitrates to. This is
     /// what makes the hotkey, the tray, the editor button and `kayiver monitor`
     /// work identically on both desks.
+    fn host_is(&self, name: &str) -> bool {
+        if let Some(host) = self.cfg.peers.first() {
+            return host.name == name;
+        }
+        Config::load_or_init().ok()
+            .and_then(|cfg| cfg.peers.into_iter().next())
+            .is_some_and(|host| host.name == name)
+    }
+
     fn request_shared_owner(&mut self, owner: &str) {
         if self.arbiter {
             self.set_shared_owner(owner);
@@ -637,7 +641,7 @@ impl Router {
         if let Some(inj)=self.injector.as_mut() {inj.release_all();}
         {
             let _gate=self.ctl.motion_gate.lock().unwrap();
-            if let Some(b)=*self.ctl.blocked.read().unwrap() {self.park_off_hidden_panel(b);}
+            self.park_off_hidden_panels(&self.ctl.blocked.read().unwrap());
             platform::rebase_native_capture();
             self.ctl.navigation.lock().unwrap().drive(None);
             self.ctl.driven.store(false,Ordering::SeqCst);
@@ -656,52 +660,80 @@ impl Router {
     /// sitting at. Park on a monitor CENTRE rather than skipping out to the
     /// rect's edge: on a two-monitor desk that edge is usually a portal edge
     /// (and off-desktop on the panel's outer side), which is its own handover.
-    fn park_off_hidden_panel(&self, b: kayiver_core::proto::Rect) {
+    fn park_off_hidden_panels(&self, blocked: &[Rect]) {
         let (x, y) = platform::cursor_pos();
-        if !point_in(b, x, y) {
+        if !blocked.iter().any(|r| point_in(*r, x, y)) {
             return;
         }
-        if let Some(m) = platform::monitors().into_iter().find(|m| *m != b) {
+        if let Some(m) = platform::monitors().into_iter().find(|m| !blocked.contains(m)) {
             platform::warp_cursor_settled(m.x + m.w / 2, m.y + m.h / 2);
-            info!("cursor was resting on the hidden panel — parked on {m:?}");
+            info!("cursor was resting on a hidden panel — parked on {m:?}");
         }
     }
 
-    fn set_local_block(&self, rect: Option<kayiver_core::proto::Rect>) {
-        *self.ctl.blocked.write().unwrap() = rect;
+    fn set_local_blocks(&self, rects: Vec<Rect>) {
+        let mut blocked = self.ctl.blocked.write().unwrap();
+        if *blocked == rects {
+            return;
+        }
+        *blocked = rects.clone();
+        drop(blocked);
         self.ctl.wake_maintenance();
-        // Use the resolved local geometry for every ownership path: startup,
-        // local hotkey/editor, peer sync, and display arrangement changes.
-        platform::passive::show(rect.map(|r| (r,
-            "Bu ekran diğer bilgisayarı gösteriyor. Bu bilgisayara dönmek için ekranın girişini değiştirip Ctrl+Alt+M tuşlarına basın.".into()
-        )));
+        platform::passive::show_shared(rects);
     }
 
-    /// Apply a block on our copy of the panel that the PEER decided (over the
-    /// wire, or adopted from its state) — as opposed to one this desk's own
-    /// hotkey asked for, where a cursor already resting on the panel is
-    /// deliberately carried over. Nobody here pressed anything, so a cursor
-    /// sitting on the panel must be parked, never handed over. This is what
-    /// every (re)connect used to trip: the arbiter re-sends its block on
-    /// connect, the peer's cursor was still on its panel copy, and the peer
-    /// promptly took control of the arbiter with no one at its desk.
-    fn apply_peer_block(&mut self, rect: Option<kayiver_core::proto::Rect>) {
-        let sm = self.shared.read().unwrap().clone();
-        let rect = if rect.is_some() && sm.local_id.is_some() {
-            platform::resolve_shared_local(&sm).map(|(_, r)| r)
-        } else { rect };
-        if let Some(b) = rect {
-            let busy = self.ctl.forwarding.load(Ordering::SeqCst) || self.driven.is_some();
-            if !busy {
-                self.park_off_hidden_panel(b);
+    fn configured_panels(&self) -> Vec<SharedMonitor> {
+        let mut panels: Vec<_> = vec![self.shared.read().unwrap().clone()];
+        if !panels[0].configured() {
+            return Vec::new();
+        }
+        if let Ok(cfg) = Config::load_or_init() {
+            panels.extend(cfg.shared_monitor_pairs);
+        }
+        panels
+    }
+
+    fn refresh_local_blocks(&self) {
+        let panels = self.configured_panels();
+        let mut rects = Vec::new();
+        let mut routes = Vec::new();
+        if self.shared_owner != self.cfg.name {
+            for panel in panels {
+                let Some((_, local)) = platform::resolve_shared_local(&panel) else { continue };
+                if !rects.contains(&local) { rects.push(local); }
+                if let Some(peer) = shared_peer_name(&self.cfg, &panel) {
+                    if let Some(remote) = self.peer_panel_rect(&peer, &panel) {
+                        routes.push((local, peer, remote));
+                    }
+                }
             }
         }
-        self.set_local_block(rect);
-        // Don't wait a poll tick: anything already sitting on the panel we
-        // just lost is stranded right now.
-        if let Some(b) = rect {
-            platform::rescue_windows_off(b);
+        self.ctl.navigation.lock().unwrap().passive_routes = routes;
+        let busy = self.ctl.forwarding.load(Ordering::SeqCst) || self.driven.is_some();
+        if !busy {
+            self.park_off_hidden_panels(&rects);
         }
+        self.set_local_blocks(rects);
+    }
+
+    fn send_shared_blocks(&self, peer: &str) {
+        let rects = if self.shared_owner == self.cfg.name {
+            self.configured_panels().iter().filter_map(|p| self.peer_panel_rect(peer, p)).collect()
+        } else {
+            Vec::new()
+        };
+        self.send_to(peer, Msg::SharedBlocks { rects });
+    }
+
+    fn peer_panel_rect(&self, peer: &str, panel: &SharedMonitor) -> Option<Rect> {
+        let screens = self.peer_screens.read().unwrap();
+        let identities = self.monitor_identities.get(peer);
+        let displays: Vec<_> = screens.get(peer)?.iter().map(|r| {
+            let id = identities.and_then(|items| crate::ui::monitor_id_for(items, *r));
+            (id, *r)
+        }).collect();
+        kayiver_core::layout::resolve_monitor(&displays, panel.peer_id.as_deref(), panel.peer_rect)
+            .map(|i| displays[i].1)
     }
 
     /// Remember which machine the panel shows across restarts. Only a real
@@ -730,51 +762,54 @@ impl Router {
     /// Mirror the arbiter's actual screen pair, not just its editor or owner.
     /// Legacy client indices can still point at a different monitor after a
     /// primary-display change, even when its editor already shows the right pair.
-    fn adopt_shared_pair(&mut self, peer: &str, state: &str, owner: &str) -> bool {
-        let parsed = (|| -> Option<(usize, kayiver_core::proto::Rect, usize, kayiver_core::proto::Rect, Vec<kayiver_core::proto::Rect>)> {
-            let state: serde_json::Value = serde_json::from_str(state).ok()?;
-            let shared = state.get("shared_monitor")?;
-            if shared.get("peer")?.as_str()? != self.cfg.name { return None; }
-            let local_pick = usize::try_from(shared.get("peer_monitor")?.as_u64()?).ok()?;
-            let peer_pick = usize::try_from(shared.get("local_monitor")?.as_u64()?).ok()?;
-            let machines = state.get("machines")?.as_array()?;
-            let rect = |name: &str, pick: usize| {
-                let machine = machines.iter().find(|m| m["name"].as_str() == Some(name))?;
-                serde_json::from_value::<kayiver_core::proto::Rect>(machine.get("monitors")?.get(pick)?.clone()).ok()
-            };
-            let remote = machines.iter().find(|m| m["name"].as_str() == Some(peer))?;
-            let remote_screens = serde_json::from_value::<Vec<kayiver_core::proto::Rect>>(remote.get("monitors")?.clone()).ok()?;
-            Some((local_pick, rect(&self.cfg.name, local_pick)?, peer_pick, rect(peer, peer_pick)?, remote_screens))
-        })();
-        let Some((_, local_rect, peer_pick, peer_rect, remote_screens)) = parsed else { return false };
-        // A synced view can be in flight while the local monitor list changes.
-        // Bind only an exact, unique current screen; never guess from resolution.
-        let monitors = platform::monitors();
-        let picks: Vec<_> = monitors.iter().enumerate().filter(|(_, r)| **r == local_rect).map(|(i, _)| i).collect();
-        if picks.len() != 1 { return false; }
-        // StateSync is authored by the authenticated arbiter. Welcome does not
-        // include its monitors, so a newly paired client may have no cache yet.
-        cache_peer_screens(peer, &remote_screens, None, &self.peer_screens);
+    fn adopt_shared_pairs(&mut self, peer: &str, state: &str, owner: &str) -> bool {
+        let Ok(state) = serde_json::from_str::<serde_json::Value>(state) else { return false };
+        let Some(panels) = state["shared_monitors"].as_array() else { return false };
+        let Some(machines) = state["machines"].as_array() else { return false };
+        let screens = |name: &str| -> Option<Vec<Rect>> {
+            let machine = machines.iter().find(|m| m["name"].as_str() == Some(name))?;
+            serde_json::from_value(machine["monitors"].clone()).ok()
+        };
+        let Some(local) = screens(&self.cfg.name) else { return false };
+        let Some(remote) = screens(peer) else { return false };
+        cache_peer_screens(peer, &remote, None, &self.peer_screens);
         let Ok(mut saved) = Config::load_or_init() else { return false };
-        let mut next = self.shared.read().unwrap().clone();
-        next.local_index = Some(if cfg!(target_os = "macos") { picks[0] as u32 + 1 } else { picks[0] as u32 });
-        next.local_rect = Some(local_rect);
-        next.local_id = platform::identified_monitors().get(picks[0]).and_then(|(id, _)| id.clone());
-        next.peer_index = Some(if saved.peer(peer).and_then(|p| p.os.as_deref()) == Some("macos") {
-            peer_pick as u32 + 1
-        } else { peer_pick as u32 });
-        next.peer_rect = Some(peer_rect);
-        next.peer = Some(peer.to_string());
-        next.last_owner = Some(owner.to_string());
-        let changed = *self.shared.read().unwrap() != next;
-        if changed {
-            info!("shared pair adopted from {peer}: local={local_rect:?}, peer={peer_rect:?}");
-            *self.shared.write().unwrap() = next.clone();
+        let local_displays = platform::identified_monitors();
+        let mut mirrored = panels.iter().filter_map(|panel| {
+            if panel["peer"].as_str()? != self.cfg.name { return None; }
+            let local_rect = *local.get(panel["peer_monitor"].as_u64()? as usize)?;
+            let peer_pick = panel["local_monitor"].as_u64()? as usize;
+            let peer_rect = *remote.get(peer_pick)?;
+            // Never bind a panel by index when the local display changed in flight.
+            let mut matches = local_displays.iter().enumerate().filter(|(_, (_, r))| *r == local_rect);
+            let (index, (local_id, _)) = matches.next()?;
+            if matches.next().is_some() { return None; }
+            Some(SharedMonitor {
+                local_index: Some(index as u32 + u32::from(cfg!(target_os = "macos"))),
+                local_rect: Some(local_rect),
+                local_id: local_id.clone(),
+                peer_index: Some(peer_pick as u32 + u32::from(saved.peer(peer).and_then(|p| p.os.as_deref()) == Some("macos"))),
+                peer_rect: Some(peer_rect),
+                peer_id: self.monitor_identities.get(peer)
+                    .and_then(|monitors| crate::ui::monitor_id_for(monitors, peer_rect)),
+                peer: Some(peer.to_string()),
+                ..Default::default()
+            })
+        });
+        let mut primary = mirrored.next().unwrap_or_default();
+        let additional: Vec<_> = mirrored.collect();
+        primary.hotkey = saved.shared_monitor.hotkey;
+        primary.last_owner = primary.configured().then(|| owner.to_string());
+        let changed = *self.shared.read().unwrap() != primary || saved.shared_monitor_pairs != additional;
+        if saved.shared_monitor != primary || saved.shared_monitor_pairs != additional {
+            saved.shared_monitor = primary.clone();
+            saved.shared_monitor_pairs = additional;
+            if let Err(e) = saved.save() {
+                warn!("could not persist shared panels: {e:#}");
+                return false;
+            }
         }
-        if saved.shared_monitor != next {
-            saved.shared_monitor = next;
-            if let Err(e) = saved.save() { warn!("could not persist shared pair: {e:#}"); }
-        }
+        *self.shared.write().unwrap() = primary;
         changed
     }
 
@@ -801,8 +836,11 @@ impl Router {
                 }
             }
             Msg::MonitorIdentity { monitors } => {
+                crate::ui::set_monitor_identities(&name, monitors.clone());
                 self.monitor_identities.insert(name.clone(), monitors);
+                self.refresh_local_blocks();
                 self.refresh_navigation();
+                self.broadcast_state();
             }
             Msg::NavigationRejected {stamp,reason}=>{
                 let current={
@@ -863,39 +901,35 @@ impl Router {
                     InputEvent::Wheel {dx,dy}=>i.wheel(dx,dy),
                 }}
             }
-            Msg::SharedBlock { rect } => {
-                info!("shared block -> {rect:?}");
-                self.apply_peer_block(rect);
+            Msg::SharedBlock { .. } => {}
+            Msg::SharedBlocks { rects } => {
+                if !self.arbiter && self.host_is(&name) {
+                    let mut verified = self.configured_panels().iter()
+                        .filter_map(|p| platform::resolve_shared_local(p).map(|(_, r)| r))
+                        .filter(|r| rects.contains(r))
+                        .collect::<Vec<_>>();
+                    verified.dedup();
+                    self.park_off_hidden_panels(&verified);
+                    self.set_local_blocks(verified);
+                }
+            }
+            Msg::MonitorDetails { displays } => {
+                crate::ui::set_monitor_details(&name, displays);
+                self.broadcast_state();
             }
             Msg::Arrange { monitors } => self.adopt_arrangement(monitors),
-            Msg::StateSync { state, shared_configured, owner } => {
-                // Only the arbiter authors the editor view; it must never adopt
-                // the other side's copy of it (both machines broadcast on
-                // connect, so without this they would overwrite each other).
-                if self.arbiter {
+            Msg::StateSync { state, shared_configured: _, owner } => {
+                if self.arbiter || !self.host_is(&name) {
                     return;
                 }
-                debug!("state synced from {name} ({} bytes)", state.len());
-                let pair_changed = self.adopt_shared_pair(&name, &state, &owner);
+                self.adopt_shared_pairs(&name, &state, &owner);
                 crate::ui::set_synced_state(state);
-                crate::ui::set_shared_state(shared_configured, Some(name.clone()), Some(owner.clone()));
-                // The arbiter's word on who the panel shows is THE state; ours
-                // was only ever a restart-restored guess. Adopt it, or the two
-                // desks disagree forever (each side's copy of the owner only
-                // moved on its own hotkey) and re-assert opposite blocks at
-                // every reconnect — both panels blocked, each cursor skipping.
                 let sm = self.shared.read().unwrap().clone();
-                let known = owner == self.cfg.name
-                    || shared_peer_name(&self.cfg, &sm).as_deref() == Some(owner.as_str());
-                if sm.configured() && known && (self.shared_owner != owner || pair_changed) {
-                    info!("shared owner adopted from {name}: {owner}");
-                    self.shared_owner = owner.clone();
-                    self.persist_shared_owner(&owner);
-                    crate::ui::set_shared_owner(Some(owner.clone()));
-                    let to_me = owner == self.cfg.name;
-                    self.apply_peer_block(if to_me { None } else { sm.local_rect });
-                    self.refresh_portals();
-                }
+                self.shared_owner = owner.clone();
+                crate::ui::set_shared_state(sm.configured(), Some(name), Some(owner));
+                self.ctl.shared_hotkey.store(sm.configured() && sm.hotkey, Ordering::SeqCst);
+                self.refresh_local_blocks();
+                self.refresh_portals();
             }
             // Exhaustive on purpose — no catch-all. These are consumed by the
             // session reader itself, or are not router business. Adding a
@@ -1113,10 +1147,9 @@ impl Router {
         }
     }
 
-    /// Flip which machine the shared panel is "showing": attach the display on
-    /// the new owner, detach it on the other side. `owner` is a machine name
-    /// or "toggle". Mirrors the physical input switch the user just pressed
-    /// (or is about to press) on the monitor itself.
+    /// Switch which machine the shared panels are showing. Mirrors the
+    /// physical input switch by updating cursor routing and passive notices.
+    /// `owner` is a machine name or "toggle".
     fn set_shared_owner(&mut self, owner: &str) {
         let sm = self.shared.read().unwrap().clone();
         if !sm.configured() {
@@ -1148,21 +1181,11 @@ impl Router {
         crate::ui::set_shared_error(None);
         self.broadcast_state();
 
-        // Cursor-skip model (no display is ever touched): the machine that is
-        // NOT being shown blocks its shared rect so the cursor skips over it.
-        // Local (host): block local_rect unless the host owns the panel.
-        self.set_local_block(if to_me { None } else { sm.local_rect });
+        self.refresh_local_blocks();
         self.refresh_navigation();
-
-        // Peer: block its rect when the host owns the panel; clear when it does.
-        let block = if to_me { sm.peer_rect } else { None };
-        let msg = Msg::SharedBlock { rect: block };
-        let sent = {
-            let sessions = self.sessions.lock().unwrap();
-            sessions.get(&peer).map(|(_, tx)| tx.send(msg).is_ok()).unwrap_or(false)
-        };
-        if !sent {
-            warn!("shared monitor: peer '{peer}' offline");
+        self.send_shared_blocks(&peer);
+        if !self.session_exists(&peer) {
+            warn!("shared monitors: peer '{peer}' offline");
             crate::ui::set_shared_error(Some(format!("{peer} offline")));
         }
 
@@ -1182,7 +1205,7 @@ impl Router {
             self.send_to_focus(Msg::Leave);
             self.focus = None;
             self.exit_forwarding();
-            if let Some(lr) = sm.local_rect {
+            if let Some((_, lr)) = platform::resolve_shared_local(&sm) {
                 platform::warp_cursor_settled(lr.x + lr.w / 2, lr.y + lr.h / 2);
             }
         }
@@ -1224,6 +1247,7 @@ impl Router {
                 }
                 self.motion_receivers.remove(&name);
                 self.monitor_identities.remove(&name);
+                crate::ui::set_monitor_identities(&name, Vec::new());
                 info!("client disconnected: {name}");
                 // If it was driving us, take our own desk back: portals re-arm
                 // and any key it left held is released.
@@ -1260,8 +1284,15 @@ impl Router {
                 self.local_screens = platform::monitors();
                 self.ctl.update_bounds(platform::desktop_bounds());
                 self.refresh_shared_rects();
+                self.refresh_local_blocks();
                 self.refresh_portals();
                 self.broadcast_state();
+                if self.arbiter {
+                    let peer = shared_peer_name(&self.cfg, &self.shared.read().unwrap());
+                    if let Some(peer) = peer {
+                        self.send_shared_blocks(&peer);
+                    }
+                }
             }
 
         }
@@ -1332,9 +1363,9 @@ impl Router {
         let mut new_peer = sm.peer_rect;
         let peer_rect = sm.peer_rect.or_else(|| saved.as_ref().and_then(|s| s.peer_rect));
         if let (Some(pr), Some(peer)) = (peer_rect, shared_peer_name(&self.cfg, &sm)) {
-            let screens = self.peer_screens.read().unwrap().get(&peer).cloned().unwrap_or_default();
-            let displays: Vec<_> = screens.iter().map(|r| (None, *r)).collect();
-            new_peer = kayiver_core::layout::resolve_monitor(&displays, None, Some(pr)).map(|i| screens[i]);
+            let mut panel = sm.clone();
+            panel.peer_rect = Some(pr);
+            new_peer = self.peer_panel_rect(&peer, &panel);
             if let Some(r) = new_peer.filter(|r| *r != pr) {
                 info!("shared panel moved on {peer}: {pr:?} -> {r:?}");
             }
@@ -1357,10 +1388,7 @@ impl Router {
         }
         let owner = self.shared_owner.clone();
         if self.arbiter { self.set_shared_owner(&owner); }
-        else {
-            let blocked = self.ctl.blocked.read().unwrap().is_some();
-            if blocked { self.apply_peer_block(new_local); }
-        }
+        else { self.refresh_local_blocks(); }
     }
 
     /// Send key/button releases to the currently focused peer so nothing
@@ -1406,29 +1434,39 @@ impl Router {
         use kayiver_core::motion::{Desk, SharedPanel, Topology};
         let mut local: Vec<_> = platform::identified_monitors().into_iter().enumerate()
             .map(|(index,(id,r))|(id.unwrap_or_else(||format!("legacy-{index}")),r)).collect();
-        let configured=self.shared.read().unwrap().clone();
-        if self.shared_owner!=self.cfg.name && shared_peer_name(&self.cfg,&configured).is_some_and(|p|!self.session_exists(&p)) {
-            local.retain(|(_,r)|Some(*r)!=configured.local_rect);
+        let configured = self.shared.read().unwrap().clone();
+        let panels = self.configured_panels();
+        let peer = shared_peer_name(&self.cfg, &configured);
+        if self.shared_owner != self.cfg.name && peer.as_ref().is_some_and(|p| !self.session_exists(p)) {
+            let blocked = self.ctl.blocked.read().unwrap();
+            let visible: Vec<_> = local.iter().filter(|(_, r)| !blocked.contains(r)).cloned().collect();
+            // An offline peer cannot receive a handoff. Keep recovery possible
+            // when every local monitor belongs to the shared set.
+            if !visible.is_empty() { local = visible; }
         }
-        let mut desks=vec![Desk {machine:self.cfg.name.clone(),monitors:local.clone()}];
-        for (name,monitors) in &self.monitor_identities {
-            if self.session_exists(name) { desks.push(Desk {machine:name.clone(),monitors:monitors.clone()}); }
+        let mut desks = vec![Desk { machine: self.cfg.name.clone(), monitors: local.clone() }];
+        for (name, monitors) in &self.monitor_identities {
+            if self.session_exists(name) {
+                desks.push(Desk { machine: name.clone(), monitors: monitors.clone() });
+            }
         }
-        desks.sort_by(|a,b|a.machine.cmp(&b.machine));
-        for d in &mut desks {d.monitors.sort_by(|a,b|a.0.cmp(&b.0));}
-        let sm=self.shared.read().unwrap().clone();
-        let panel=(|| {
-            let peer=shared_peer_name(&self.cfg,&sm)?;
-            let lr=sm.local_rect?;let pr=sm.peer_rect?;
-            let l:Vec<_>=local.iter().filter(|(_,r)|*r==lr).collect();
-            let remote=self.monitor_identities.get(&peer)?;
-            let r:Vec<_>=remote.iter().filter(|(_,r)|*r==pr).collect();
-            if l.len()!=1 || r.len()!=1 {return None;}
-            Some(SharedPanel {a:format!("{}:{}",self.cfg.name,l[0].0),b:format!("{}:{}",peer,r[0].0),owner:self.shared_owner.clone()})
-        })();
+        desks.sort_by(|a, b| a.machine.cmp(&b.machine));
+        for d in &mut desks { d.monitors.sort_by(|a, b| a.0.cmp(&b.0)); }
+        let aliases: Vec<_> = panels.iter().filter_map(|panel| {
+            let peer = peer.as_ref()?;
+            let (_, local_rect) = platform::resolve_shared_local(panel)?;
+            let peer_rect = self.peer_panel_rect(peer, panel)?;
+            let l = local.iter().find(|(_, r)| *r == local_rect)?;
+            let r = self.monitor_identities.get(peer)?.iter().find(|(_, r)| *r == peer_rect)?;
+            Some(SharedPanel {
+                a: format!("{}:{}", self.cfg.name, l.0),
+                b: format!("{}:{}", peer, r.0),
+                owner: self.shared_owner.clone(),
+            })
+        }).collect();
         let links:Vec<_>=self.layout.read().unwrap().links.iter().map(|l|(l.from.clone(),l.edge,l.to.clone())).collect();
         let mut nav=self.ctl.navigation.lock().unwrap();
-        let mut topology=Topology::compile(nav.topology.revision,&desks,panel.as_ref(),&links);
+        let mut topology=Topology::compile_panels(nav.topology.revision,&desks,&aliases,&links);
         let changed=topology!=nav.topology;
         if changed {topology.revision=nav.topology.revision+1;}
         nav.install(self.cfg.name.clone(),topology.clone());
@@ -1462,8 +1500,8 @@ impl Router {
         }
         self.forwarded_keys.clear();
         self.exit_forwarding();
-        let blocked=*self.ctl.blocked.read().unwrap();
-        if let Some(r)=self.local_screens.iter().find(|r|Some(**r)!=blocked) {
+        let blocked=self.ctl.blocked.read().unwrap().clone();
+        if let Some(r)=self.local_screens.iter().find(|r| !blocked.contains(r)).or_else(|| self.local_screens.first()) {
             platform::warp_cursor_settled(r.x+r.w/2,r.y+r.h/2);
         }
         if matches!(reason, "active display changed" | "escape shortcut restored local control") {
@@ -1561,7 +1599,6 @@ async fn watch_layout(
                     mod_hid(&new_cfg.win_modifiers.cmd, 0xE3),
                 );
                 *ctl.tablet_edge.write().unwrap() = new_cfg.tablet_edge.as_deref().and_then(parse_edge);
-                let _ = evt_tx.send(SessionEvent::LayoutChanged); // re-arm portals
                 let changed = {
                     let mut l = layout.write().unwrap();
                     if *l != new_cfg.layout {
@@ -1594,6 +1631,7 @@ async fn watch_layout(
                         None,
                     );
                 }
+                let _ = evt_tx.send(SessionEvent::LayoutChanged);
             }
             Err(e) => warn!("config changed but reload failed: {e}"),
         }
@@ -1963,6 +2001,7 @@ async fn run_session(
     let geo_task = tokio::spawn(async move {
         let mut changes=platform::SystemChanges::new();
         let mut last = platform::monitors();
+        let mut last_details = platform::monitor_details();
         let mut desired=Config::load_or_init().map(|c|c.arrangement).unwrap_or_default();
         let path=Config::path();
         let modified=||std::fs::metadata(&path).and_then(|m|m.modified()).ok();
@@ -1998,6 +2037,11 @@ async fn run_session(
                     continue;
                 }
             }
+            let details = platform::monitor_details();
+            if details != last_details {
+                last_details = details.clone();
+                let _ = geo_tx.send(Msg::MonitorDetails { displays: details });
+            }
             if mons == last {
                 continue;
             }
@@ -2017,6 +2061,7 @@ async fn run_session(
     let identities = platform::identified_monitors().into_iter().enumerate()
         .map(|(index,(id,rect))|(id.unwrap_or_else(||format!("legacy-{index}")),rect)).collect();
     let _ = out_tx.send(Msg::MonitorIdentity { monitors: identities });
+    let _ = out_tx.send(Msg::MonitorDetails { displays: platform::monitor_details() });
 
     // Writer task: a single serial writer, no competing branch — every frame
     // reaches the socket whole, so the nonce stays in lockstep with the peer.
@@ -2233,7 +2278,7 @@ fn cursor_near_portal(ctl: &CaptureCtl, previous: &mut Option<kayiver_core::moti
     }
     // The shared panel is a portal too: while the peer owns it, entering the
     // blocked rect hands control over, so loitering near it warms the radio.
-    ctl.blocked.read().unwrap().map_or(false, |r| {
+    ctl.blocked.read().unwrap().iter().any(|r| {
         x >= r.x - WARM_EDGE_PX
             && x < r.x + r.w + WARM_EDGE_PX
             && y >= r.y - WARM_EDGE_PX

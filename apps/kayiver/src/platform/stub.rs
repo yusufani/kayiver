@@ -20,7 +20,7 @@ pub fn apply_arrangement(_desired: &[Rect]) -> Result<bool> {
 
 /// Windows-only: rescuing windows off a hidden monitor is a Win32 window
 /// manager job. Elsewhere the OS keeps its own arrangement, so nothing to do.
-pub fn rescue_windows_off(_blocked: Rect) -> usize {
+pub fn rescue_windows_off(_blocked: &[Rect]) -> usize {
     0
 }
 

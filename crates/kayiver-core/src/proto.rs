@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::layout::Edge;
 
 /// Bumped on incompatible changes. Peers with different versions refuse to talk.
-pub const PROTOCOL_VERSION: u16 = 18;
+pub const PROTOCOL_VERSION: u16 = 19;
 
 /// A rectangle in a machine's own desktop coordinate space (bounding box of
 /// all its monitors). Origin is top-left on every platform: platform backends
@@ -172,7 +172,18 @@ pub enum Msg {
     FileFrame { token:u64, id:u64, offset:u64, data:Vec<u8>, is_eof:bool },
     DataReceipt {token:u64,accepted:bool},
     ImageFrame {token:u64,id:u64,offset:u32,data:Vec<u8>},
+    /// The arbiter sends the entire passive set in one update.
+    SharedBlocks { rects: Vec<Rect> },
+    MonitorDetails { displays: Vec<MonitorDetails> },
+}
 
+/// OS-reported information for a monitor in its desktop coordinate space.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MonitorDetails {
+    pub rect: Rect,
+    pub name: Option<String>,
+    pub pixel_size: Option<(u32, u32)>,
+    pub refresh_hz: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

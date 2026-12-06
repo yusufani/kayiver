@@ -37,6 +37,8 @@ pub struct PeerLive {
     pub link_label: Option<String>,
     /// Per-monitor "is a built-in laptop panel" flags the peer reported.
     pub builtin: Vec<bool>,
+    pub monitor_details: Vec<kayiver_core::proto::MonitorDetails>,
+    monitor_identities: Vec<(String, kayiver_core::proto::Rect)>,
 }
 
 /// Commands the editor (or `kayiver monitor`) sends to the running host router.
@@ -222,6 +224,23 @@ pub fn set_connected(peer: &str, connected: bool) {
 
 pub fn set_builtin(peer: &str, flags: Vec<bool>) {
     live().lock().unwrap().peers.entry(peer.to_string()).or_default().builtin = flags;
+}
+
+pub fn set_monitor_identities(peer: &str, monitors: Vec<(String, kayiver_core::proto::Rect)>) {
+    live().lock().unwrap().peers.entry(peer.to_owned()).or_default().monitor_identities = monitors;
+}
+
+pub fn monitor_id_for(
+    monitors: &[(String, kayiver_core::proto::Rect)],
+    rect: kayiver_core::proto::Rect,
+) -> Option<String> {
+    let mut matches = monitors.iter().filter(|(_, r)| *r == rect);
+    let (id, _) = matches.next()?;
+    (matches.next().is_none() && !id.starts_with("legacy-")).then(|| id.clone())
+}
+
+pub fn set_monitor_details(peer: &str, details: Vec<kayiver_core::proto::MonitorDetails>) {
+    live().lock().unwrap().peers.entry(peer.to_owned()).or_default().monitor_details = details;
 }
 
 pub fn builtin_of(peer: &str) -> Vec<bool> {
@@ -1154,50 +1173,72 @@ fn api_set_shared(body: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// POST /api/shared-config — persist which panel is shared.
+/// POST /api/shared-config — add a pair of displays to the shared group.
 /// Body: {"local_monitor":N, "peer":"name", "peer_monitor":M, "hotkey":bool}
 /// where the monitor fields are 0-based editor picks (order of the machine's
 /// monitor list); they are converted to each platform's display indexing
 /// (macOS display lists are 1-based, Windows attached order is 0-based).
-/// Body {"clear":true} removes the configuration.
+/// Body {"remove":true,"local_monitor":N} removes one pair.
+/// Body {"clear":true} removes every pair.
 fn api_shared_config(body: &[u8]) -> Result<()> {
+    static EDIT_SHARED: Mutex<()> = Mutex::new(());
+    let _guard = EDIT_SHARED.lock().unwrap();
     let v: serde_json::Value = serde_json::from_slice(body).context("invalid JSON")?;
     let mut cfg = Config::load_or_init()?;
-    if v.get("clear").and_then(|x| x.as_bool()).unwrap_or(false) {
-        cfg.shared_monitor.local_index = None;
-        cfg.shared_monitor.local_id = None;
-        cfg.shared_monitor.local_rect = None;
-        cfg.shared_monitor.peer_index = None;
-        cfg.shared_monitor.peer_rect = None;
-        cfg.shared_monitor.peer = None;
-        cfg.save()?;
-        return Ok(());
-    }
-    let local_pick = v.get("local_monitor").and_then(|x| x.as_u64()).context("missing local_monitor")? as u32;
-    let peer_pick = v.get("peer_monitor").and_then(|x| x.as_u64()).context("missing peer_monitor")? as u32;
-    let peer_name = v.get("peer").and_then(|x| x.as_str()).context("missing peer")?.to_string();
-    // Capture both monitors' geometry now — it becomes the safety check that
-    // prevents ever detaching the wrong monitor later.
+    anyhow::ensure!(cfg.mode == kayiver_core::config::Mode::Host, "edit shared monitors on the host");
+    let mut panels: Vec<_> = cfg.shared_panels().cloned().collect();
     let displays = crate::platform::identified_monitors();
-    let (local_id, local_rect) = displays.get(local_pick as usize).cloned().context("local monitor is no longer connected")?;
-    let peer = cfg
-        .peers
-        .iter()
-        .find(|x| x.name == peer_name)
-        .with_context(|| format!("unknown peer '{peer_name}'"))?;
-    let peer_rect = peer.screens.get(peer_pick as usize).copied().context("peer monitor is no longer available")?;
-
-    let to_platform_index = |os: &str, pick: u32| if os == "macos" { pick + 1 } else { pick };
-    cfg.shared_monitor.local_index = Some(to_platform_index(std::env::consts::OS, local_pick));
-    cfg.shared_monitor.local_id = local_id;
-    cfg.shared_monitor.local_rect = Some(local_rect);
-    cfg.shared_monitor.peer_index =
-        Some(to_platform_index(peer.os.as_deref().unwrap_or("windows"), peer_pick));
-    cfg.shared_monitor.peer_rect = Some(peer_rect);
-    cfg.shared_monitor.peer = Some(peer_name);
-    if let Some(h) = v.get("hotkey").and_then(|x| x.as_bool()) {
-        cfg.shared_monitor.hotkey = h;
+    let local_index = |p: &kayiver_core::config::SharedMonitor| {
+        kayiver_core::layout::resolve_monitor(&displays, p.local_id.as_deref(), p.local_rect)
+    };
+    if v.get("clear").and_then(|x| x.as_bool()) == Some(true) {
+        panels.clear();
+    } else {
+        let local_pick = v["local_monitor"].as_u64().context("missing local_monitor")? as usize;
+        if v["remove"].as_bool() == Some(true) {
+            let index = panels.iter().position(|p| local_index(p) == Some(local_pick))
+                .context("shared panel is no longer available")?;
+            panels.remove(index);
+        } else {
+            let peer_pick = v["peer_monitor"].as_u64().context("missing peer_monitor")? as usize;
+            let peer_name = v["peer"].as_str().context("missing peer")?;
+            let (local_id, local_rect) = displays.get(local_pick).cloned()
+                .context("local monitor is no longer connected")?;
+            let peer = cfg.peer(peer_name).context("unknown peer")?;
+            let peer_rect = peer.screens.get(peer_pick).copied()
+                .context("peer monitor is no longer available")?;
+            let identities = live().lock().unwrap().peers.get(peer_name)
+                .map(|p| p.monitor_identities.clone()).unwrap_or_default();
+            let peer_id = monitor_id_for(&identities, peer_rect);
+            let primary_peer = cfg.shared_monitor.peer.as_deref()
+                .or_else(|| cfg.peers.first().map(|p| p.name.as_str()));
+            anyhow::ensure!(panels.is_empty() || primary_peer == Some(peer_name),
+                "shared panels must use the same pair of computers");
+            anyhow::ensure!(!panels.iter().any(|p| {
+                local_index(p) == Some(local_pick) || match (&p.peer_id, &peer_id) {
+                    (Some(existing), Some(selected)) => existing == selected,
+                    _ => p.peer_rect == Some(peer_rect),
+                }
+            }),
+                "one of these monitors already belongs to a shared panel");
+            panels.push(kayiver_core::config::SharedMonitor {
+                local_index: Some(local_pick as u32 + u32::from(cfg!(target_os = "macos"))),
+                local_id,
+                local_rect: Some(local_rect),
+                peer: Some(peer_name.to_string()),
+                peer_id,
+                peer_index: Some(peer_pick as u32 + u32::from(peer.os.as_deref() == Some("macos"))),
+                peer_rect: Some(peer_rect),
+                ..Default::default()
+            });
+        }
     }
+    let mut panels = panels.into_iter();
+    let mut primary = panels.next().unwrap_or_default();
+    primary.hotkey = cfg.shared_monitor.hotkey;
+    primary.last_owner = if primary.configured() { cfg.shared_monitor.last_owner } else { None };
+    cfg.shared_monitor = primary;
+    cfg.shared_monitor_pairs = panels.collect();
     cfg.save()?;
     Ok(())
 }
@@ -1220,6 +1261,9 @@ fn api_state() -> Result<String> {
                     for m in ms {
                         let me = m.get("name").and_then(|n| n.as_str()) == Some(cfg.name.as_str());
                         m["me"] = serde_json::Value::Bool(me);
+                        if me {
+                            m["monitor_details"] = serde_json::to_value(crate::platform::monitor_details())?;
+                        }
                     }
                 }
                 // The shared-monitor block is written from the HOST's
@@ -1233,15 +1277,20 @@ fn api_state() -> Result<String> {
                             .find(|m| m["name"].as_str() != Some(cfg.name.as_str()))
                             .and_then(|m| m["name"].as_str().map(String::from))
                     });
-                let flip = v["shared_monitor"].as_object().is_some()
-                    && v["shared_monitor"]["peer"].as_str() == Some(cfg.name.as_str());
-                if let (true, Some(host)) = (flip, host_name) {
-                    let sm = &mut v["shared_monitor"];
-                    let host_local = sm["local_monitor"].clone();
-                    let host_peer_mon = sm["peer_monitor"].clone();
-                    sm["local_monitor"] = host_peer_mon;
-                    sm["peer_monitor"] = host_local;
-                    sm["peer"] = serde_json::Value::String(host);
+                if let Some(host) = host_name {
+                    let flip = |panel: &mut serde_json::Value| {
+                        if panel["peer"].as_str() == Some(cfg.name.as_str()) {
+                            let host_local = panel["local_monitor"].clone();
+                            panel["local_monitor"] = panel["peer_monitor"].clone();
+                            panel["peer_monitor"] = host_local;
+                            panel["peer"] = serde_json::Value::String(host.clone());
+                        }
+                    };
+                    if let Some(primary) = v.get_mut("shared_monitor") { flip(primary); }
+                    if let Some(panels) = v.get_mut("shared_monitors").and_then(|p| p.as_array_mut()) {
+                        panels.retain(|p| p["peer"].as_str() == Some(cfg.name.as_str()));
+                        for panel in panels { flip(panel); }
+                    }
                 }
                 return Ok(v.to_string());
             }
@@ -1253,40 +1302,44 @@ fn api_state() -> Result<String> {
         "me": true,
         "monitors": crate::platform::monitors(),
         "builtin": crate::platform::builtin_flags(),
+        "monitor_details": crate::platform::monitor_details(),
     })];
     for p in &cfg.peers {
+        let monitor_details = live().lock().unwrap().peers.get(&p.name)
+            .map(|peer| peer.monitor_details.clone()).unwrap_or_default();
         machines.push(serde_json::json!({
             "name": p.name,
             "me": false,
             // Real shapes once the peer has connected at least once.
             "monitors": if p.screens.is_empty() { &fallback } else { &p.screens },
             "builtin": builtin_of(&p.name),
+            "monitor_details": monitor_details,
         }));
     }
     // Editor-facing view of the shared-monitor config: raw platform indices
     // converted back to 0-based monitor picks.
-    let sm = &cfg.shared_monitor;
-    let local_pick = crate::platform::resolve_shared_local(sm).map(|(i, _)| i);
-    let shared = if sm.configured() && local_pick.is_some() {
-        let peer_name = sm.peer.clone().or_else(|| cfg.peers.first().map(|p| p.name.clone()));
-        let peer_pick = peer_name.as_ref().and_then(|n| cfg.peer(n)).and_then(|p| {
-            let displays: Vec<_> = p.screens.iter().map(|r| (None, *r)).collect();
-            kayiver_core::layout::resolve_monitor(&displays, None, sm.peer_rect)
-        });
-        serde_json::json!({
+    let shared: Vec<_> = cfg.shared_panels().filter_map(|panel| {
+        let (local_pick, _) = crate::platform::resolve_shared_local(panel)?;
+        let peer_name = panel.peer.as_deref().or_else(|| cfg.peers.first().map(|p| p.name.as_str()))?;
+        let peer = cfg.peer(peer_name)?;
+        let live_identities = live().lock().unwrap().peers.get(peer_name)
+            .map(|p| p.monitor_identities.clone()).unwrap_or_default();
+        let displays: Vec<_> = peer.screens.iter().map(|r| (monitor_id_for(&live_identities, *r), *r)).collect();
+        let peer_id = (!live_identities.is_empty()).then_some(panel.peer_id.as_deref()).flatten();
+        let peer_pick = kayiver_core::layout::resolve_monitor(&displays, peer_id, panel.peer_rect)?;
+        Some(serde_json::json!({
             "local_monitor": local_pick,
             "peer": peer_name,
             "peer_monitor": peer_pick,
-            "hotkey": sm.hotkey,
-        })
-    } else {
-        serde_json::Value::Null
-    };
+            "hotkey": cfg.shared_monitor.hotkey,
+        }))
+    }).collect();
     Ok(serde_json::to_string(&serde_json::json!({
         "machines": machines,
         "label_anchor": if cfg.mode == kayiver_core::config::Mode::Host { Some(cfg.name.as_str()) } else { cfg.peers.first().map(|p| p.name.as_str()) },
         "links": cfg.layout.links,
-        "shared_monitor": shared,
+        "shared_monitor": shared.first(),
+        "shared_monitors": shared,
     }))?)
 }
 

@@ -5,8 +5,8 @@
 //! background thread. The editor window is a WKWebView (wry) pointed at the
 //! embedded server — no external browser involved.
 //!
-//! The app stays an `Accessory`: the menu bar and editor are available
-//! without a Dock icon. A launcher reopen brings the editor to the front.
+//! The menu bar stays available in the background. Opening the editor adds
+//! it to the Dock until the editor closes.
 
 #![cfg(target_os = "macos")]
 
@@ -162,7 +162,7 @@ pub fn run_editor() -> Result<()> {
 
 fn run_shell(open_window_now: bool) -> Result<()> {
     let mut event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
-    // Stay a menu-bar app even while the editor is open.
+    // Login launches stay in the menu bar until the editor opens.
     event_loop.set_activation_policy(ActivationPolicy::Accessory);
 
     let editor_proxy=event_loop.create_proxy();
@@ -224,10 +224,16 @@ fn run_shell(open_window_now: bool) -> Result<()> {
     let mut overlay: Option<(Window, WebView, (i32, i32))> = None;
     let mut quick_share: Option<(Window, WebView)> = None;
     #[cfg(not(feature = "sim"))]
-    let mut passive_notice = None;
+    let mut passive_notices = Vec::new();
     #[cfg(not(feature = "sim"))]
     let mut rescue_tick = std::time::Instant::now();
     let mut open_pending = open_window_now;
+    #[cfg(not(feature = "sim"))]
+    let refresh_monitor_names = || {
+        if let Some(mtm) = objc2_foundation::MainThreadMarker::new() {
+            crate::platform::cache_monitor_names(mtm);
+        }
+    };
 
     event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
@@ -255,10 +261,12 @@ fn run_shell(open_window_now: bool) -> Result<()> {
         }
 
         match event {
+            #[cfg(not(feature = "sim"))]
+            Event::NewEvents(tao::event::StartCause::Init) => refresh_monitor_names(),
             Event::Reopen { .. } | Event::UserEvent(UserEvent::OpenEditor) => present_editor(target, &mut editor),
             Event::UserEvent(UserEvent::Maintenance) => {
                 #[cfg(not(feature = "sim"))]
-                crate::platform::passive_macos::Notice::update(&mut passive_notice);
+                crate::platform::passive_macos::Notice::update(&mut passive_notices);
             }
             Event::UserEvent(UserEvent::Overlay { x, y, flash }) => {
                 if let Some((_, wv, origin)) = &overlay {
@@ -302,6 +310,8 @@ fn run_shell(open_window_now: bool) -> Result<()> {
                 }
             }
             Event::UserEvent(UserEvent::Status { line, warn }) => {
+                #[cfg(not(feature = "sim"))]
+                refresh_monitor_names();
                 status_item.set_text(line.clone());
                 let _ = tray.set_tooltip(Some(format!("Kayıver — {line}")));
                 // A "⚠" next to the menu-bar icon whenever something is off
@@ -310,12 +320,11 @@ fn run_shell(open_window_now: bool) -> Result<()> {
                 // An explicit empty title clears an earlier warning.
                 tray.set_title(Some(if warn { "⚠" } else { "" }));
             }
-            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
-                // Window closed → drop it and retreat to the menu bar only.
-                if let Some((window, _)) = editor.as_ref() { window.set_visible(false); }
-                editor = None;
-                target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
-                target.set_dock_visibility(false);
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } => {
+                if editor.as_ref().is_some_and(|(window, _)| window.id() == window_id) {
+                    editor = None;
+                    target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
+                }
             }
             Event::WindowEvent { window_id, event: WindowEvent::Focused(focused), .. } => {
                 if let Some((window, webview)) = &editor {
@@ -331,12 +340,12 @@ fn run_shell(open_window_now: bool) -> Result<()> {
         // Only a visible editor on a passive desk needs periodic rescue. A
         // menu-bar-only app has no GUI timer and performs no cursor polling.
         #[cfg(not(feature = "sim"))]
-        if let (Some(notice), Some((window, _))) = (&passive_notice, &editor) {
-            if notice.active() {
+        if let Some((window, _)) = &editor {
+            if !passive_notices.is_empty() {
                 let period=std::time::Duration::from_secs(1);
                 if rescue_tick.elapsed() >= period {
                     rescue_tick=std::time::Instant::now();
-                    notice.rescue_editor(window);
+                    crate::platform::passive_macos::Notice::rescue_editor(&passive_notices, window);
                 }
                 if !open_pending { *control_flow=ControlFlow::WaitUntil(rescue_tick+period); }
             }
@@ -361,13 +370,11 @@ fn present_editor(target: &EventLoopWindowTarget<UserEvent>, editor: &mut Option
     }
 }
 
-/// Focus the editor while remaining a menu-bar accessory.
+/// Promote the editor to a regular app while keeping the tray available.
 fn focus_editor(target: &EventLoopWindowTarget<UserEvent>, window: &Window) {
-    target.set_activation_policy_at_runtime(ActivationPolicy::Accessory);
-    target.set_dock_visibility(false);
+    target.set_activation_policy_at_runtime(ActivationPolicy::Regular);
     target.show_application();
-    // Unhiding alone does not activate an accessory app; launchers need the
-    // window to come forward even when another application owns focus.
+    // Launchers need the editor to come forward even when another app has focus.
     #[allow(deprecated)]
     unsafe {
         let mtm = objc2_foundation::MainThreadMarker::new_unchecked();
@@ -415,10 +422,19 @@ fn load_menubar_icon() -> Result<tray_icon::Icon> {
 }
 
 fn open_editor_window(target: &tao::event_loop::EventLoopWindowTarget<UserEvent>) -> Result<(Window, WebView)> {
+    use objc2_app_kit::NSScreen;
+    use objc2_foundation::MainThreadMarker;
+    use tao::dpi::LogicalSize;
+
+    let mtm = MainThreadMarker::new().expect("editor needs the GUI thread");
+    let (width, height) = NSScreen::mainScreen(mtm).map_or((1280.0, 840.0), |screen| {
+        let frame = screen.visibleFrame();
+        ((frame.size.width * 0.94).min(1280.0), (frame.size.height * 0.92).min(840.0))
+    });
     let window = WindowBuilder::new()
         .with_title("Kayıver")
-        .with_inner_size(tao::dpi::LogicalSize::new(1060.0, 720.0))
-        .with_min_inner_size(tao::dpi::LogicalSize::new(600.0, 400.0))
+        .with_inner_size(LogicalSize::new(width, height))
+        .with_min_inner_size(LogicalSize::new(width.min(720.0), height.min(500.0)))
         .build(target)?;
     let webview = wry::WebViewBuilder::new()
         .with_url(crate::ui::url())

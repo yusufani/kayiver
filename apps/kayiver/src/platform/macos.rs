@@ -94,6 +94,10 @@ extern "C" {
     fn CGGetActiveDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
     fn CGGetOnlineDisplayList(max: u32, ids: *mut u32, count: *mut u32) -> i32;
     fn CGDisplayBounds(id: u32) -> CGRect;
+    fn CGDisplayCopyDisplayMode(id: u32) -> *const c_void;
+    fn CGDisplayModeGetPixelWidth(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetPixelHeight(mode: *const c_void) -> usize;
+    fn CGDisplayModeGetRefreshRate(mode: *const c_void) -> f64;
     fn CGConfigureDisplayOrigin(config: *mut c_void, id: u32, x: i32, y: i32) -> i32;
     fn CGCancelDisplayConfiguration(config: *mut c_void) -> i32;
     fn CGDisplayIsInMirrorSet(display: u32) -> u32;
@@ -230,7 +234,7 @@ pub fn apply_arrangement(desired: &[Rect]) -> Result<bool> {
 }
 
 /// Rescue standard windows off the locally hidden shared panel using AX.
-pub fn rescue_windows_off(blocked: Rect) -> usize {
+pub fn rescue_windows_off(blocked: &[Rect]) -> usize {
     super::window_rescue_macos::rescue(blocked)
 }
 
@@ -257,6 +261,43 @@ pub fn builtin_flags() -> Vec<bool> {
 
 pub fn monitors() -> Vec<Rect> {
     online_display_ids().into_iter().map(|id| unsafe { cgrect_to_rect(CGDisplayBounds(id)) }).collect()
+}
+
+static MONITOR_NAMES: std::sync::Mutex<Vec<(Rect, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// NSScreen names are only available on AppKit's main thread.
+pub(crate) fn cache_monitor_names(mtm: objc2_foundation::MainThreadMarker) {
+    let screens = objc2_app_kit::NSScreen::screens(mtm);
+    let Some(primary) = screens.firstObject() else { return };
+    let height = primary.frame().size.height;
+    let names = screens.iter().map(|screen| {
+        let frame = screen.frame();
+        (Rect {
+            x: frame.origin.x.round() as i32,
+            y: (height - frame.origin.y - frame.size.height).round() as i32,
+            w: frame.size.width.round() as i32,
+            h: frame.size.height.round() as i32,
+        }, screen.localizedName().to_string())
+    }).collect();
+    *MONITOR_NAMES.lock().unwrap() = names;
+}
+
+pub fn monitor_details() -> Vec<kayiver_core::proto::MonitorDetails> {
+    let names = MONITOR_NAMES.lock().unwrap();
+    online_display_ids().into_iter().map(|id| unsafe {
+        let rect = cgrect_to_rect(CGDisplayBounds(id));
+        let name = names.iter().find(|(r, _)| *r == rect).map(|(_, n)| n.clone());
+        let mode = CGDisplayCopyDisplayMode(id);
+        let (pixel_size, refresh_hz) = if mode.is_null() {
+            (None, None)
+        } else {
+            let size = (CGDisplayModeGetPixelWidth(mode) as u32, CGDisplayModeGetPixelHeight(mode) as u32);
+            let hz = CGDisplayModeGetRefreshRate(mode);
+            CFRelease(mode);
+            (Some(size), (hz.is_finite() && hz > 0.0).then_some(hz))
+        };
+        kayiver_core::proto::MonitorDetails { rect, name, pixel_size, refresh_hz }
+    }).collect()
 }
 
 pub fn desktop_bounds() -> Rect {
