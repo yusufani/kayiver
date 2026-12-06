@@ -75,6 +75,9 @@ pub struct Config {
     pub layout: Layout,
     #[serde(default)]
     pub shared_monitor: SharedMonitor,
+    /// More panels on the same physical KVM switch as the primary panel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_monitor_pairs: Vec<SharedMonitor>,
     #[serde(default)]
     pub remote: RemoteApi,
     /// How long the cursor must rest against a portal edge before it crosses to
@@ -166,6 +169,9 @@ pub struct SharedMonitor {
     /// The peer's own index for the same panel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_index: Option<u32>,
+    /// Stable identity reported by the peer, when the platform provides one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_id: Option<String>,
     /// The peer's shared monitor geometry (same safety check on its side).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peer_rect: Option<crate::proto::Rect>,
@@ -207,6 +213,7 @@ impl Default for SharedMonitor {
             local_rect: None,
             peer: None,
             peer_index: None,
+            peer_id: None,
             peer_rect: None,
             hotkey: true,
             last_owner: None,
@@ -264,6 +271,7 @@ impl Default for Config {
             peers: Vec::new(),
             layout: Layout::default(),
             shared_monitor: SharedMonitor::default(),
+            shared_monitor_pairs: Vec::new(),
             remote: RemoteApi::default(),
             edge_dwell_ms: 0,
             corner_barrier_px: 0,
@@ -328,6 +336,12 @@ impl Config {
         Ok(())
     }
 
+    pub fn shared_panels(&self) -> impl Iterator<Item = &SharedMonitor> {
+        std::iter::once(&self.shared_monitor)
+            .chain(&self.shared_monitor_pairs)
+            .filter(|panel| panel.configured())
+    }
+
     pub fn peer(&self, name: &str) -> Option<&Peer> {
         self.peers.iter().find(|p| p.name == name)
     }
@@ -358,6 +372,7 @@ mod tests {
                 links: vec![Link { from: "mac-studio".into(), edge: Edge::Right, to: "win".into() }],
             },
             shared_monitor: SharedMonitor::default(),
+            shared_monitor_pairs: Vec::new(),
             remote: RemoteApi::default(),
             edge_dwell_ms: 0,
             corner_barrier_px: 0,

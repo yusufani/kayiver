@@ -517,6 +517,69 @@ fn client_can_switch_the_shared_panel() {
     });
 }
 
+#[test]
+fn three_shared_panels_switch_together_even_when_no_local_screen_is_visible() {
+    let base = 28440;
+    let host_config = format!(
+        r#"name = "simhost"
+mode = "host"
+port = {base}
+
+[[peers]]
+name = "simwin"
+psk = "{PSK}"
+
+[shared_monitor]
+local_index = 1
+peer = "simwin"
+peer_index = 0
+local_rect = {{ x = 0, y = 0, w = 1280, h = 800 }}
+peer_rect = {{ x = 0, y = 0, w = 1600, h = 1000 }}
+
+[[shared_monitor_pairs]]
+local_index = 2
+peer = "simwin"
+peer_index = 1
+local_rect = {{ x = 1280, y = 0, w = 1280, h = 800 }}
+peer_rect = {{ x = 1600, y = 0, w = 1600, h = 1000 }}
+
+[[shared_monitor_pairs]]
+local_index = 3
+peer = "simwin"
+peer_index = 2
+local_rect = {{ x = 2560, y = 0, w = 1280, h = 800 }}
+peer_rect = {{ x = 3200, y = 0, w = 1600, h = 1000 }}
+"#
+    );
+    let mut host = Machine::spawn(
+        "host", &host_config, "0,0,1280,800;1280,0,1280,800;2560,0,1280,800", base + 1, "three-panels",
+    );
+    let mut client = Machine::spawn(
+        "client", &client_cfg(base), "0,0,1600,1000;1600,0,1600,1000;3200,0,1600,1000",
+        base + 2, "three-panels",
+    );
+    let blocked = |state: serde_json::Value| state["blocked_panels"].as_array().unwrap().len();
+    wait_until("all client copies are passive", Duration::from_secs(10), || {
+        let client_state = client.state();
+        client_state["navigation"]["surfaces"] == 3 && blocked(client_state) == 3
+    });
+    client.ctl(serde_json::json!({"op":"hotkey"}));
+    wait_until("all host copies are passive and client copies are active", Duration::from_secs(10), || {
+        blocked(host.state()) == 3 && blocked(client.state()) == 0
+    });
+    host.ctl(serde_json::json!({"op":"warp","x":2900,"y":360}));
+    host.ctl(serde_json::json!({"op":"input_move","dx":20,"dy":0}));
+    wait_until("motion from the hidden third copy reaches the visible third panel", Duration::from_secs(5), || {
+        let state = client.state();
+        state["driven"] == true && state["cursor"][0].as_i64().is_some_and(|x| (3200..4800).contains(&x))
+    });
+    host.ctl(serde_json::json!({"op":"hotkey"}));
+    wait_until("ownership returns to the host and releases forwarding", Duration::from_secs(10), || {
+        let host_state = host.state();
+        host_state["forwarding"] == false && blocked(host_state) == 0 && blocked(client.state()) == 3
+    });
+}
+
 /// Bug class #7: reclaiming the panel while still forwarding to the peer must
 /// pull input home, not just flip the display-side bookkeeping.
 ///

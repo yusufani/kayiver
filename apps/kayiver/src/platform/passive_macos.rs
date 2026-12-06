@@ -9,7 +9,7 @@ use objc2_app_kit::{
 };
 use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSSize, NSString};
 
-type State = Option<(Rect, String)>;
+type State = (Vec<Rect>, &'static str);
 static PENDING: OnceLock<Mutex<Option<State>>> = OnceLock::new();
 static NOTIFY: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
@@ -19,8 +19,8 @@ pub fn register_notifier(notify: impl Fn() + Send + Sync + 'static) {
     if let Some(notify) = NOTIFY.get() { notify(); }
 }
 
-pub fn show(state: State) {
-    *PENDING.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some(state);
+pub fn show(rects: Vec<Rect>, message: &'static str) {
+    *PENDING.get_or_init(|| Mutex::new(None)).lock().unwrap() = Some((rects, message));
     if let Some(notify) = NOTIFY.get() { notify(); }
 }
 
@@ -32,43 +32,38 @@ pub struct Notice {
 }
 
 impl Notice {
-    pub fn active(&self) -> bool { self.blocked.is_some() }
-    /// Called by the existing GUI tick; nested Option preserves explicit hides
-    /// and retains an early engine update until the shell is ready.
-    pub fn update(notice: &mut Option<Self>) {
-        let state = PENDING.get_or_init(|| Mutex::new(None)).lock().unwrap().take();
-        let Some(state) = state else { return };
-        let Some((r, msg)) = state else {
-            if let Some(n) = notice.as_mut() { n.blocked = None; n.panel.orderOut(None); }
-            return;
-        };
+    pub fn update(notices: &mut Vec<Self>) {
+        let Some((rects, message)) = PENDING.get_or_init(|| Mutex::new(None)).lock().unwrap().take() else { return };
+        for notice in notices.drain(rects.len().min(notices.len())..) {
+            notice.panel.orderOut(None);
+        }
         let mtm = MainThreadMarker::new().expect("passive notice needs GUI thread");
         // CG/AX coordinates have a top-left origin. AppKit uses the bottom-left
         // of the primary screen, including when B is above/left of A.
         let screens = NSScreen::screens(mtm);
         let Some(primary) = screens.firstObject() else { return };
-        let frame = NSRect::new(
-            NSPoint::new(r.x as f64, primary.frame().size.height - (r.y + r.h) as f64),
-            NSSize::new(r.w as f64, r.h as f64),
-        );
-        let n = notice.get_or_insert_with(|| Self::new(mtm, frame));
-        n.blocked = Some(r);
-        n.panel.setFrame_display(frame, true);
-        let width = (r.w as f64 - 80.0).max(1.0);
-        n.title.setFrame(NSRect::new(NSPoint::new(40.0, r.h as f64 / 2.0 + 12.0), NSSize::new(width, 52.0)));
-        n.message.setFrame(NSRect::new(NSPoint::new(40.0, r.h as f64 / 2.0 - 110.0), NSSize::new(width, 100.0)));
-        n.message.setStringValue(&NSString::from_str(&msg));
-        n.panel.orderFrontRegardless();
+        for (index, r) in rects.into_iter().enumerate() {
+            let frame = NSRect::new(
+                NSPoint::new(r.x as f64, primary.frame().size.height - (r.y + r.h) as f64),
+                NSSize::new(r.w as f64, r.h as f64),
+            );
+            if index == notices.len() { notices.push(Self::new(mtm, frame)); }
+            let n = &mut notices[index];
+            n.blocked = Some(r);
+            n.panel.setFrame_display(frame, true);
+            let width = (r.w as f64 - 80.0).max(1.0);
+            n.title.setFrame(NSRect::new(NSPoint::new(40.0, r.h as f64 / 2.0 + 12.0), NSSize::new(width, 52.0)));
+            n.message.setFrame(NSRect::new(NSPoint::new(40.0, r.h as f64 / 2.0 - 110.0), NSSize::new(width, 100.0)));
+            n.message.setStringValue(&NSString::from_str(message));
+            n.panel.orderFrontRegardless();
+        }
     }
 
     /// AX cannot set our own windows from a worker; use AppKit on main.
-    pub fn rescue_editor(&self, window: &tao::window::Window) {
+    pub fn rescue_editor(notices: &[Self], window: &tao::window::Window) {
         use tao::platform::macos::WindowExtMacOS;
-        let Some(blocked) = self.blocked else { return };
-        let Some(mut target) = super::monitors().into_iter().find(|r|
-            r.right() <= blocked.x || r.x >= blocked.right()
-                || r.bottom() <= blocked.y || r.y >= blocked.bottom()
-        ) else { return };
+        let blocked: Vec<_> = notices.iter().filter_map(|n| n.blocked).collect();
+        let Some(mut target) = super::monitors().into_iter().find(|r| !blocked.contains(r)) else { return };
         target.y += 32;
         target.h -= 32;
         if target.w <= 0 || target.h <= 0 { return; }
@@ -83,7 +78,7 @@ impl Notice {
             let win = Rect { x: f.origin.x.round() as i32,
                 y: (height - f.origin.y - f.size.height).round() as i32,
                 w: f.size.width.round() as i32, h: f.size.height.round() as i32 };
-            if let Some(to) = kayiver_core::layout::relocate_off(win, blocked, target) {
+            if let Some(to) = blocked.into_iter().find_map(|r| kayiver_core::layout::relocate_off(win, r, target)) {
                 ns.setFrameTopLeftPoint(NSPoint::new(to.x as f64, height - to.y as f64));
             }
         }

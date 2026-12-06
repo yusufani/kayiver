@@ -293,7 +293,6 @@
   #setMsg { font-size: 12px; color: var(--muted); min-height: 16px; flex: 1; }
 
   /* ---- responsive: narrow / short windows ---- */
-  @media (max-width: 1200px) { .legend { display: none; } }
   @media (max-width: 760px) {
     header { flex-wrap: wrap; gap: 8px 14px; padding: 12px 16px 8px; }
     .brand .sub { display: none; }
@@ -393,6 +392,19 @@
     footer { padding:10px 12px; }
     #msg { flex-basis:100%; }
   }
+  #deviceList { display:flex; flex-shrink:0; flex-wrap:wrap; gap:8px; margin:0 14px; max-height:146px; overflow:auto; }
+  .device-chip { display:flex; align-items:center; gap:8px; padding:5px 8px 5px 10px; border:1px solid var(--line2); border-radius:9px; background:var(--bg2); min-width:0; max-width:100%; }
+  .device-chip .legdot { flex:none; }
+  .device-chip strong { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; font-size:13px; }
+  .device-chip small { white-space:nowrap; color:var(--muted); }
+  .device-chip .screen-pick { min-width:24px; padding-inline:5px; }
+  #monitorDetails { display:grid; gap:3px; margin-top:12px; color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
+  .device-chip button, #renameDialog button, #renameDialog input { padding:5px 8px; font:inherit; font-size:12px; color:var(--text); background:var(--bg2); border:1px solid var(--line2); border-radius:6px; }
+  #renameDialog { width:min(360px, calc(100% - 24px)); color:var(--text); background:var(--panel); border:1px solid var(--line2); border-radius:12px; padding:20px; }
+  #renameDialog::backdrop { background:rgba(0,0,0,.55); }
+  #renameDialog label, #renameDialog small { display:block; margin-bottom:8px; }
+  #renameDialog input { width:100%; margin:6px 0 12px; }
+  #renameDialog .actions { display:flex; justify-content:space-between; gap:8px; }
   @media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; transition:none!important; } }
 </style>
 </head>
@@ -418,7 +430,6 @@
     </div>
   </div>
   <div class="statusbar" id="statusbar">
-    <div class="legend" id="legend"></div>
     <div class="stat"><span class="dot" id="hostDot"></span><span id="hostTxt">connecting…</span></div>
     <div class="stat" id="linkStat" style="display:none;gap:6px;align-items:center">
       <span id="linkTxt" style="opacity:.85"></span>
@@ -439,8 +450,21 @@
      color: var(--danger); font-size: 12.5px;"></div>
 
 <button id="permissionsBanner" style="display:none"></button>
+<section id="deviceList" aria-label="Devices"></section>
+<dialog id="renameDialog">
+  <form id="renameForm" method="dialog">
+    <label for="renameInput" id="renameLabel">Device name</label>
+    <small id="renameOriginal"></small>
+    <input id="renameInput" type="text" maxlength="48" autocomplete="off" autofocus>
+    <div class="actions">
+      <button id="renameReset" type="button">Use original</button>
+      <button id="renameCancel" type="button">Cancel</button>
+      <button id="renameSave" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
 <div class="workspace"><div id="canvas"><button id="sharedBtn"></button><div id="zoomBox"><button id="zoomOut" title="Zoom out">−</button><span id="zoomLbl">100%</span><button id="zoomIn" title="Zoom in">+</button><button id="zoomReset" title="Reset">⟲</button></div></div>
-<aside id="deviceInspector" aria-label="Seçili ekran"><div class="inspector-kicker" id="inspectorTitle">Ekran</div><h2 id="inspectorLetter">—</h2><div id="inspectorMachine">—</div><dl><dt id="resolutionTitle">Çözünürlük</dt><dd id="inspectorResolution">—</dd><dt id="typeTitle">Cihaz türü</dt><dd id="inspectorType">—</dd><dt id="positionTitle">Konum</dt><dd id="inspectorPosition">—</dd><dt id="sharingTitle">Paylaşım</dt><dd id="inspectorSharing">—</dd></dl><button id="inspectorKind" type="button">Laptop / Monitör</button><p class="inspector-note" id="inspectorHint">Ekranları sürükleyerek yerleştir. Yalnızca birleşen ekran kenarları geçiş oluşturur.</p></aside></div>
+<aside id="deviceInspector" aria-label="Seçili ekran"><div class="inspector-kicker" id="inspectorTitle">Ekran</div><h2 id="inspectorLetter">—</h2><div id="inspectorMachine">—</div><dl><dt id="resolutionTitle">Çözünürlük</dt><dd id="inspectorResolution">—</dd><dt id="typeTitle">Cihaz türü</dt><dd id="inspectorType">—</dd><dt id="positionTitle">Konum</dt><dd id="inspectorPosition">—</dd><dt id="sharingTitle">Paylaşım</dt><dd id="inspectorSharing">—</dd></dl><div id="monitorDetails"></div><button id="inspectorKind" type="button">Laptop / Monitör</button><p class="inspector-note" id="inspectorHint">Ekranları sürükleyerek yerleştir. Yalnızca birleşen ekran kenarları geçiş oluşturur.</p></aside></div>
 
 
 <footer>
@@ -673,7 +697,7 @@ function applyStaticI18n() {
   renderPermissions(lastPermissions);
 }
 function hk() { return /Mac/.test(navigator.platform) ? '⌘⌥M' : 'Ctrl+Alt+M'; }
-function setLang(l) { lang = l; localStorage.setItem('kayiver-lang', l); applyStaticI18n(); renderLegend(); renderDock(); selectScreen(); }
+function setLang(l) { lang = l; localStorage.setItem('kayiver-lang', l); applyStaticI18n(); renderDeviceList(); renderDock(); selectScreen(); }
 
 const SNAP = 16;
 const OVERLAP_MIN = 0.30;
@@ -687,7 +711,7 @@ const COLORS = [
 ];
 let machines = [];     // {name, me, colorIdx}
 let mons = [];         // per-monitor tiles
-let sharedCfg = null;
+let sharedCfg = [];
 let sharedLive = {};
 let dockPanelOpen = false;
 let settings = {};
@@ -695,7 +719,7 @@ let candidate = null;
 let selectedScreen = null;
 let draftPositions = null;
 let draftGeometry = '';
-const geometrySignature = s => JSON.stringify([s.machines.map(m => [m.name,m.monitors]),s.shared_monitor]);
+const geometrySignature = s => JSON.stringify([s.machines.map(m => [m.name,m.monitors]),s.shared_monitors ?? s.shared_monitor]);
 const screenKey = t => t.machine + ':' + t.idx;
 const lookSelect = document.getElementById('lookSelect');
 try { lookSelect.value = localStorage.getItem('kayiver-look') === 'gallery' ? 'gallery' : 'precision'; } catch (_) {}
@@ -706,8 +730,20 @@ lookSelect.addEventListener('change', () => {
 });
 function selectScreen(tile) {
   if (tile) selectedScreen = screenKey(tile);
-  for (const m of mons) m.el.classList.toggle('selected',screenKey(m) === selectedScreen);
-  const tileNow = mons.find(m => screenKey(m) === selectedScreen && m.el.style.display !== 'none');
+  const tileNow = mons.find(m => screenKey(m) === selectedScreen);
+  const pair = sharedPairs().find(({a, b}) => tileNow === a || tileNow === b);
+  for (const m of mons) m.el.classList.toggle('selected', m === (pair?.a ?? tileNow));
+  const details = document.getElementById('monitorDetails');
+  details.replaceChildren();
+  const info = tileNow?.details;
+  if (info) {
+    const metrics = [info.pixel_size?.join(' × '), info.refresh_hz && (Math.round(info.refresh_hz * 100) / 100) + ' Hz'];
+    for (const value of [info.name, metrics.filter(Boolean).join(' · ')].filter(Boolean)) {
+      const line = document.createElement('span');
+      line.textContent = value;
+      details.appendChild(line);
+    }
+  }
   const english = lang === 'en';
   document.getElementById('inspectorTitle').textContent = english ? 'Selected screen' : 'Seçili ekran';
   document.getElementById('resolutionTitle').textContent = english ? 'Resolution' : 'Çözünürlük';
@@ -717,13 +753,13 @@ function selectScreen(tile) {
   document.getElementById('snapLabel').textContent = english ? 'Snap nearby edges' : 'Hizalama yardımı';
   document.getElementById('inspectorHint').textContent = english ? 'Drag to arrange. Only touching screen edges create crossings. Generic device artwork; no model lookup required.' : 'Sürükleyerek yerleştir. Yalnızca birleşen ekran kenarları geçiş oluşturur. Cihaz görseli temsilidir; model eşleşmesi gerekmez.';
   document.getElementById('inspectorLetter').textContent = tileNow ? tileNow.letter : '—';
-  document.getElementById('inspectorMachine').textContent = tileNow ? tileNow.machine : (english ? 'Select a screen' : 'Bir ekran seç');
+  document.getElementById('inspectorMachine').textContent = tileNow ? deviceName(tileNow.machine) : (english ? 'Select a screen' : 'Bir ekran seç');
   document.getElementById('inspectorResolution').textContent = tileNow ? tileNow.realW + ' × ' + tileNow.realH : '—';
   document.getElementById('inspectorType').textContent = tileNow ? (tileNow.el.classList.contains('laptop') ? 'Laptop' : tileNow.realH > tileNow.realW ? (english ? 'Portrait monitor' : 'Dikey monitör') : tileNow.realW / tileNow.realH > 2 ? 'Ultrawide' : (english ? 'Monitor' : 'Monitör')) : '—';
   const arranged=tileNow ? peerArrangements()[tileNow.machine]?.[tileNow.idx] : null;
   document.getElementById('inspectorPosition').textContent = tileNow ? (arranged?.x ?? tileNow.realX) + ', ' + (arranged?.y ?? tileNow.realY) : '—';
-  document.getElementById('inspectorSharing').textContent = tileNow ? (tileNow.el.classList.contains('panel') ? (english ? 'Shared screen' : 'Ortak ekran') : (tileNow.me ? (english ? 'Local' : 'Yerel') : (english ? 'Peer' : 'Diğer bilgisayar'))) : '—';
-  const kindButton=document.getElementById('inspectorKind');kindButton.disabled=!tileNow || tileNow.el.classList.contains('panel');kindButton.textContent=english?'Change device appearance':'Cihaz görünümünü değiştir';
+  document.getElementById('inspectorSharing').textContent = tileNow ? (pair ? (english ? 'Shared screen' : 'Ortak ekran') : (tileNow.me ? (english ? 'Local' : 'Yerel') : (english ? 'Peer' : 'Diğer bilgisayar'))) : '—';
+  const kindButton=document.getElementById('inspectorKind');kindButton.disabled=!tileNow || !!pair;kindButton.textContent=english?'Change device appearance':'Cihaz görünümünü değiştir';
 }
 document.getElementById('inspectorKind').addEventListener('click',()=>mons.find(m=>screenKey(m)===selectedScreen)?.el.querySelector('.kind').click());
 const canvas = document.getElementById('canvas');
@@ -779,7 +815,7 @@ canvas.addEventListener('pointerdown', e => {
   const end=()=>{canvas.removeEventListener('pointermove',move);canvas.removeEventListener('pointerup',end);canvas.removeEventListener('pointercancel',end);refreshSnap();};
   canvas.addEventListener('pointermove',move);canvas.addEventListener('pointerup',end);canvas.addEventListener('pointercancel',end);
 });
-function stateSignature(s) { return JSON.stringify([s.machines.map(m => [m.name, m.me, m.monitors, m.builtin]), s.shared_monitor,s.links]); }
+function stateSignature(s) { return JSON.stringify([s.machines.map(m => [m.name, m.me, m.monitors, m.builtin, m.monitor_details]), s.shared_monitors ?? s.shared_monitor,s.links]); }
 
 let lastBuiltState = null; // kept so a window resize can re-fit the whole map
 function buildFromState(s) {
@@ -788,7 +824,7 @@ function buildFromState(s) {
   lastBuiltState = s;
   document.querySelectorAll('.mon').forEach(e => e.remove());
   sharedBtn.style.display = 'none'; candidate = null;
-  sharedCfg = s.shared_monitor;
+  sharedCfg = s.shared_monitors ?? (s.shared_monitor ? [s.shared_monitor] : []);
 
   // Use the same anchor and name order for letters and colors on both machines.
   const anchor = s.label_anchor || s.machines[0]?.name;
@@ -801,7 +837,7 @@ function buildFromState(s) {
   for (const m of s.machines) maxW = Math.max(maxW, bbox(m.monitors).w);
   // Build geometry first; fit the COMPLETE visible arrangement after shared merging.
   const targetW = Math.max(300, Math.min(720, canvas.clientWidth * 0.72));
-  const scale = Math.min(0.18, targetW / maxW);
+  const scale = Math.min(0.30, targetW / maxW);
 
   // per-machine cluster origins from the saved links
   const clusterPos = placeMachines(s.machines, s.links, scale);
@@ -815,6 +851,7 @@ function buildFromState(s) {
         machine: m.name, me: m.me, idx,
         realW: mon.w, realH: mon.h, realX: mon.x, realY: mon.y,
         builtin: !!(m.builtin || [])[idx],
+        details: m.monitor_details?.find(info => ['x','y','w','h'].every(key => info.rect[key] === mon[key])),
         w: mon.w * scale, h: mon.h * scale,
         x: clusterPos[m.name].x + (mon.x - bb.x) * scale,
         y: clusterPos[m.name].y + (mon.y - bb.y) * scale,
@@ -844,9 +881,9 @@ function buildFromState(s) {
   applyDraftPositions();
   fitArrangement();
   mons.forEach(pos);
-  refreshSnap(); renderLegend(); renderDock();
+  refreshSnap(); renderDeviceList(); renderDock();
   const visible = mons.filter(t => t.el.style.display !== 'none');
-  if (!visible.some(t => screenKey(t) === selectedScreen)) selectedScreen = visible.length ? screenKey(visible[0]) : null;
+  if (!mons.some(t => screenKey(t) === selectedScreen)) selectedScreen = visible.length ? screenKey(visible[0]) : null;
   selectScreen();
 }
 
@@ -917,7 +954,7 @@ function makeTile(t) {
     '<span class="res">' + t.realW + '×' + t.realH + '</span>' +
     '<button type="button" class="kind" aria-label="Ekran türü: laptop / monitör"></button>';
   // Machine names are untrusted network data, not HTML.
-  el.querySelector('.name').textContent = t.machine;
+  el.querySelector('.name').textContent = deviceName(t.machine);
   const kindKey = 'kayiver-kind:' + t.machine + ':' + t.idx + ':' + t.realW + 'x' + t.realH;
   const kindEl = el.querySelector('.kind');
   const paintKind = () => {
@@ -945,7 +982,7 @@ function makeTile(t) {
     if (t.el.style.display === 'none') return; // hidden peer half of a panel
     el.setPointerCapture(e.pointerId);
     selectScreen(t);
-    const sp = sharedPair();
+    const sp = sharedPairs().find(pair => pair.a === t);
     // Grabbing the split panel pans the whole arrangement (it's the shared
     // screen — everything hangs off it). Grabbing any other monitor moves just
     // that one, with a live snap guide toward neighbouring edges.
@@ -1001,35 +1038,25 @@ function makeTile(t) {
   });
 }
 
-// The two tiles that are the same physical shared panel (a = my half = front).
-function sharedPair() {
-  if (!sharedCfg) return null;
+// Each physical panel appears once, with the peer's copy kept for coordinate mapping.
+function sharedPairs() {
   const me = machines.find(m => m.me);
-  const a = me && tileOf(me.name, sharedCfg.local_monitor);
-  const b = tileOf(sharedCfg.peer, sharedCfg.peer_monitor);
-  return (a && b) ? { a, b } : null;
-}
-// Back-compat shim for callers that still want the pair as an array.
-function sharedStack() { const p = sharedPair(); return p ? [p.a, p.b] : []; }
-
-// Fold the shared pair into ONE rectangle split into a section per machine, and
-// hang each machine's OTHER monitors off it by real geometry (so C sits above
-// the panel deterministically, every load). User-placed monitors keep their
-// saved spot instead of the geometric default.
-function mergeShared() {
-  mons.forEach(t => {
-    t.el.classList.remove('panel', 'stacked'); t.el.style.display = ''; t.el.style.zIndex = '';
-    const w = t.el.querySelector('.splitwrap'); if (w) w.remove();
-    const bd = t.el.querySelector('.panel-badge'); if (bd) bd.remove();
+  if (!me) return [];
+  return sharedCfg.flatMap(config => {
+    const a = tileOf(me.name, config.local_monitor);
+    const b = tileOf(config.peer, config.peer_monitor);
+    return a && b ? [{a, b}] : [];
   });
-  const sp = sharedPair();
-  if (!sp) return;
-  const { a, b } = sp;
-  // peer half sits exactly under my half and is hidden; the split represents it
-  b.x = a.x; b.y = a.y; b.w = a.w; b.h = a.h;
-  b.el.style.width = a.w + 'px'; b.el.style.height = a.h + 'px';
-  b.el.style.display = 'none'; pos(b);
+}
+
+function sharedPair() { return sharedPairs()[0]; }
+
+function mergeShared() {
+  const pairs = sharedPairs();
+  if (!pairs.length) return;
+  const { a, b } = pairs[0];
   const anchor = { [a.machine]: a, [b.machine]: b };
+  const paired = new Set(pairs.flatMap(({a, b}) => [a, b]));
   // `b`'s on-screen size was just forced to match `a` above, even though its
   // REAL resolution is usually different (the shared panel is one physical
   // concept drawn at one size, not two). A sibling monitor on b's side —
@@ -1045,9 +1072,8 @@ function mergeShared() {
     [b.machine]: { x: a.w / (b.realW || 1), y: a.h / (b.realH || 1) },
   };
   for (const o of mons) {
-    if (o === a || o === b) continue;
+    if (paired.has(o)) continue;
     if (!(o.machine === a.machine || o.machine === b.machine)) continue;
-    if (savedHas(o)) { clamp(o); pos(o); continue; }
     const an = anchor[o.machine];
     const sc = scaleOf[o.machine];
     o.x = a.x + (o.realX - an.realX) * sc.x;
@@ -1064,22 +1090,27 @@ function mergeShared() {
     o.el.style.width = o.w + 'px'; o.el.style.height = o.h + 'px';
     pos(o);
   }
-  renderSplit(a, b);
+  for (const {a, b} of pairs) {
+    b.x = a.x; b.y = a.y; b.w = a.w; b.h = a.h;
+    b.el.style.display = 'none';
+    renderSplit(a, b);
+  }
 }
 
-let panelEl = null;
 function renderSplit(a, b) {
   a.el.classList.add('panel');
   a.el.style.zIndex = 6;
-  panelEl = a.el;
   const badge = document.createElement('span');
   badge.className = 'panel-badge'; badge.textContent = t('sharedBadge');
   a.el.appendChild(badge);
   // small × to remove the shared panel (was a bottom-card link before)
   const x = document.createElement('span');
   x.className = 'panel-x'; x.textContent = '×'; x.title = t('removeSetting');
-  x.addEventListener('click', e => { e.stopPropagation(); unshare(); });
-  a.el.appendChild(x);
+  if (settings.mode !== 'client') {
+    x.addEventListener('pointerdown', event => event.stopPropagation());
+    x.addEventListener('click', event => { event.stopPropagation(); unshare(a.idx); });
+    a.el.appendChild(x);
+  }
   const wrap = document.createElement('div');
   wrap.className = 'splitwrap';
   const sides = [
@@ -1097,7 +1128,7 @@ function renderSplit(a, b) {
       '<span class="segltr">' + s.ltr + '</span>' +
       '<span class="segname"></span>' +
       '<span class="segpick">' + t('activate') + '</span>';
-    seg.querySelector('.segname').textContent=s.name;
+    seg.querySelector('.segname').textContent = deviceName(s.name);
     wrap.appendChild(seg);
   }
   a.el.appendChild(wrap);
@@ -1105,9 +1136,8 @@ function renderSplit(a, b) {
 }
 // Highlight the half whose machine currently owns (is showing on) the panel.
 function updatePanelOwner() {
-  if (!panelEl) return;
   const owner = sharedLive.owner;
-  panelEl.querySelectorAll('.splitseg').forEach(seg => {
+  canvas.querySelectorAll('.splitseg').forEach(seg => {
     seg.classList.toggle('active', !!owner && seg.dataset.machine === owner);
   });
   renderDock();
@@ -1126,11 +1156,17 @@ async function setOwner(name) {
     msgEl.textContent = 'could not switch the panel: ' + e.message;
   }
 }
-async function unshare() {
-  await fetch('/api/shared-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clear: true }) });
-  const p = sharedPair();
-  if (p) { p.b.x = p.a.x + 40; p.b.y = p.a.y + 40; }
-  sharedCfg = null; panelEl = null; mergeShared(); mons.forEach(pos); updateOverlap(); renderLegend();
+async function saveSharedChange(change, message) {
+  const r = await fetch('/api/shared-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(change) });
+  if (!r.ok) throw new Error(await r.text());
+  await refreshStateIfChanged();
+  setMsg(message, 'ok');
+}
+
+async function unshare(localMonitor) {
+  try {
+    await saveSharedChange({ remove: true, local_monitor: localMonitor }, t('sharedRemoved'));
+  } catch (error) { setMsg(t('saveFail') + error.message, 'err'); }
 }
 
 // ---- live snap guide (animated edge shown while dragging) ------------------
@@ -1166,7 +1202,6 @@ function showSnapGuide(t) {
 // save/restore hooks are no-ops.
 let gScale = 1;
 try { localStorage.removeItem('kayiver-pos-v1'); } catch (_) {}
-const savedHas = () => false;
 function savePositions() {
   const visible=mons.filter(t=>t.el.style.display!=='none');
   const anchor=sharedPair()?.a || visible[0];
@@ -1182,7 +1217,7 @@ function applyDraftPositions() {
     const t=mons.find(t=>screenKey(t)===p.key);
     if (t) {t.x=anchor.x+p.x*gScale;t.y=anchor.y+p.y*gScale;}
   }
-  const sp=sharedPair();if(sp){sp.b.x=sp.a.x;sp.b.y=sp.a.y;}
+  for (const {a, b} of sharedPairs()) { b.x = a.x; b.y = a.y; }
 }
 function applySaved() {}
 
@@ -1275,10 +1310,10 @@ function renderCorridors() {
   // The merged shared panel belongs to BOTH machines, so its seams are
   // crossings too — this keeps the corridors identical on host and client
   // (whose "me" side of the split differs).
-  const sp = sharedPair(); const panel = sp && sp.a;
+  const shared = new Set(sharedPairs().map(pair => pair.a));
   for (const a of vis) for (const b of vis) {
     if (a === b) continue;
-    if (a.machine === b.machine && a !== panel && b !== panel) continue;
+    if (a.machine === b.machine && !shared.has(a) && !shared.has(b)) continue;
     const key = [a.machine + a.idx, b.machine + b.idx].sort().join('|');
     if (seen.has(key)) continue;
     let bar = null;
@@ -1337,9 +1372,9 @@ function mapCursor(c) {
   if (target.el.style.display === 'none') {
     // One physical shared panel has two native coordinate spaces. Draw the
     // hidden alias on the visible merged panel using its native fractions.
-    const shared = sharedPair();
-    if (!shared || (target !== shared.a && target !== shared.b)) return null;
-    view = shared.a.el.style.display !== 'none' ? shared.a : shared.b;
+    const shared = sharedPairs().find(pair => pair.b === target);
+    if (!shared) return null;
+    view = shared.a;
   }
   return { x: view.x + (c.x - target.realX) * view.w / Math.max(1, target.realW),
            y: view.y + (c.y - target.realY) * view.h / Math.max(1, target.realH) };
@@ -1385,25 +1420,21 @@ function setLive(on) { liveOn = on; localStorage.setItem('kayiver-live', on ? '1
 function renderDock() {
   const od = document.getElementById('ownerDock');
   od.innerHTML = '';
-  if (sharedCfg && dockPanelOpen) {
+  if (sharedCfg.length && dockPanelOpen) {
     const lbl = document.createElement('span');
     lbl.style.cssText = 'font-size:11.5px;color:var(--muted);white-space:nowrap;';
-    lbl.textContent = t('panelOwners');
+    lbl.textContent = sharedCfg.length > 1 ? (lang === 'en' ? 'Shared screens · ' : 'Ortak ekranlar · ') + sharedCfg.length : t('panelOwners');
     od.appendChild(lbl);
     for (const m of machines) {
-      if (!m.me && m.name !== sharedCfg.peer) continue;
+      if (!m.me && m.name !== sharedCfg[0].peer) continue;
       const active = sharedLive.owner === m.name;
       const b = document.createElement('button');
       b.className = 'dock-btn' + (active ? ' active' : '');
-      b.textContent = m.name;
+      b.textContent = deviceName(m.name);
       b.onclick = () => setOwner(m.name);
       od.appendChild(b);
     }
-    const rm = document.createElement('a');
-    rm.textContent = t('removeSetting');
-    rm.style.cssText = 'font-size:11px;color:var(--faint);cursor:pointer;';
-    rm.onclick = () => unshare();
-    od.appendChild(rm);
+
   }
   const dot = document.getElementById('liveDot');
   dot.style.cssText = 'width:7px;height:7px;border-radius:50%;background:' + (liveOn ? 'var(--good)' : 'var(--faint)') + ';' + (liveOn ? 'box-shadow:0 0 7px var(--good);' : '');
@@ -1411,15 +1442,94 @@ function renderDock() {
   document.getElementById('liveBtn').classList.toggle('active', liveOn);
 }
 
-function renderLegend() {
-  const el = document.getElementById('legend');
-  el.innerHTML = '';
+const renameDialog = document.getElementById('renameDialog');
+const renameInput = document.getElementById('renameInput');
+let renamingDevice = null;
+
+function deviceName(name) {
+  try { return localStorage.getItem('kayiver-device-name:' + name) || name; }
+  catch (_) { return name; }
+}
+
+function openRename(name) {
+  renamingDevice = name;
+  const english = lang === 'en';
+  document.getElementById('renameLabel').textContent = english ? 'Device name' : 'Cihaz adı';
+  document.getElementById('renameOriginal').textContent = (english ? 'Original: ' : 'Asıl ad: ') + name;
+  document.getElementById('renameReset').textContent = english ? 'Use original' : 'Asıl adı kullan';
+  document.getElementById('renameCancel').textContent = english ? 'Cancel' : 'Vazgeç';
+  document.getElementById('renameSave').textContent = english ? 'Save' : 'Kaydet';
+  renameInput.value = deviceName(name);
+  renameDialog.showModal();
+  renameInput.select();
+}
+
+function saveDeviceName(value) {
+  const name = renamingDevice;
+  const key = 'kayiver-device-name:' + name;
+  try {
+    const label = value.trim();
+    if (label && label !== name) localStorage.setItem(key, label);
+    else localStorage.removeItem(key);
+  } catch (_) {
+    setMsg(lang === 'en' ? 'Could not save the device name.' : 'Cihaz adı kaydedilemedi.', 'err');
+    return;
+  }
+  renameDialog.close();
+  // Update labels in place so a rename also preserves unsaved layout changes.
+  for (const tile of mons) {
+    if (tile.machine === name) tile.el.querySelector('.name').textContent = deviceName(name);
+  }
+  for (const segment of canvas.querySelectorAll('.splitseg')) {
+    if (segment.dataset.machine === name) segment.querySelector('.segname').textContent = deviceName(name);
+  }
+  renderDeviceList();
+  renderDock();
+  selectScreen();
+}
+
+document.getElementById('renameForm').addEventListener('submit', event => {
+  event.preventDefault();
+  saveDeviceName(renameInput.value);
+});
+document.getElementById('renameReset').addEventListener('click', () => saveDeviceName(''));
+document.getElementById('renameCancel').addEventListener('click', () => renameDialog.close());
+
+function renderDeviceList() {
+  const el = document.getElementById('deviceList');
+  const english = lang === 'en';
+  const rename = english ? 'Rename' : 'Ad değiştir';
+  el.setAttribute('aria-label', english ? 'Computers' : 'Bilgisayarlar');
+  el.replaceChildren();
   for (const m of machines) {
-    const col = COLORS[m.colorIdx % COLORS.length];
-    const d = document.createElement('div'); d.className = 'legchip';
-    d.innerHTML = '<span class="legdot" style="background:' + col.c + '"></span>' + m.name + (m.me ? ' ' + t('thisMachine') : '') +
-      ' <span style="opacity:.6">(' + mons.filter(x => x.machine === m.name).map(x => x.letter).join(', ') + ')</span>';
-    el.appendChild(d);
+    const row = document.createElement('div');
+    row.className = 'device-chip';
+    const dot = document.createElement('span');
+    dot.className = 'legdot';
+    dot.style.background = colorOf(m.name).c;
+    const name = document.createElement('strong');
+    name.textContent = deviceName(m.name);
+    name.title = m.name;
+    const local = document.createElement('small');
+    local.textContent = m.me ? (english ? 'This computer' : 'Bu bilgisayar') : '';
+    row.append(dot, name);
+    if (m.me) row.appendChild(local);
+    for (const tile of mons.filter(tile => tile.machine === m.name)) {
+      const pick = document.createElement('button');
+      pick.type = 'button';
+      pick.className = 'screen-pick';
+      pick.textContent = tile.letter;
+      pick.setAttribute('aria-label', name.textContent + ' · ' + (english ? 'Screen ' : 'Ekran ') + tile.letter);
+      pick.addEventListener('click', () => selectScreen(tile));
+      row.appendChild(pick);
+    }
+    const edit = document.createElement('button');
+    edit.type = 'button';
+    edit.textContent = rename;
+    edit.setAttribute('aria-label', rename + ' · ' + name.textContent);
+    edit.addEventListener('click', () => openRename(m.name));
+    row.appendChild(edit);
+    el.appendChild(row);
   }
 }
 
@@ -1433,15 +1543,16 @@ function interArea(a, b) {
 function updateOverlap() {
   mons.forEach(t => t.el.classList.remove('overlap'));
   candidate = null;
+  if (settings.mode === 'client') { sharedBtn.style.display = 'none'; return; }
   let best = null;
   for (const a of mons) {
     if (!a.me) continue;
     // The monitor already serving as the shared panel is taken — overlapping
     // onto it isn't a "make shared" gesture, so its neighbours just attach.
-    if (sharedCfg && a.idx === sharedCfg.local_monitor) continue;
+    if (sharedCfg.some(p => p.local_monitor === a.idx)) continue;
     for (const b of mons) {
       if (b.me || b.machine === a.machine) continue;
-      if (sharedCfg && b.machine === sharedCfg.peer && b.idx === sharedCfg.peer_monitor) continue;
+      if (sharedCfg.length && (b.machine !== sharedCfg[0].peer || sharedCfg.some(p => p.peer_monitor === b.idx))) continue;
       const area = interArea(a, b);
       if (area <= 0) continue;
       const ratio = area / Math.min(a.w * a.h, b.w * b.h);
@@ -1455,27 +1566,19 @@ function updateOverlap() {
   if (!best) { sharedBtn.style.display = 'none'; return; }
   candidate = best;
   best.a.el.classList.add('overlap'); best.b.el.classList.add('overlap');
-  const already = sharedCfg && sharedCfg.peer === best.peer &&
-    sharedCfg.local_monitor === best.meMon && sharedCfg.peer_monitor === best.peerMon;
-  sharedBtn.textContent = already ? t('removeShared') : t('makeShared');
-  sharedBtn.dataset.remove = already ? '1' : '';
+  sharedBtn.textContent = t('makeShared');
   sharedBtn.style.left = best.cx + 'px'; sharedBtn.style.top = best.cy + 'px';
   sharedBtn.style.display = 'block';
 }
 
 sharedBtn.addEventListener('click', async () => {
-  if (!candidate) return;
-  if (sharedBtn.dataset.remove === '1') {
-    await fetch('/api/shared-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ clear: true }) });
-    sharedCfg = null; setMsg(t('sharedRemoved'), 'ok');
-  } else {
-    const body = { local_monitor: candidate.meMon, peer: candidate.peer, peer_monitor: candidate.peerMon, hotkey: settings.hotkey !== false };
-    const r = await fetch('/api/shared-config', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    if (r.ok) { sharedCfg = body; setMsg(t('sharedSaved'), 'ok'); }
-    else { setMsg(t('saveFail') + await r.text(), 'err'); return; }
-  }
-  sharedBtn.style.display = 'none'; candidate = null;
-  mergeShared(); savePositions(); refreshSnap();
+  if (!candidate || sharedBtn.disabled) return;
+  sharedBtn.disabled = true;
+  const { meMon, peer, peerMon } = candidate;
+  try {
+    await saveSharedChange({ local_monitor: meMon, peer, peer_monitor: peerMon }, t('sharedSaved'));
+  } catch (error) { setMsg(t('saveFail') + error.message, 'err'); }
+  finally { sharedBtn.disabled = false; }
 });
 
 function tileOf(machine, idx) { return mons.find(t => t.machine === machine && t.idx === idx); }
@@ -1862,7 +1965,7 @@ async function poll() {
 
     const prevOwner = sharedLive.owner, prevErr = sharedLive.error;
     sharedLive = st.shared || {};
-    if (sharedCfg && sharedLive.owner !== prevOwner) updatePanelOwner();
+    if (sharedCfg.length && sharedLive.owner !== prevOwner) updatePanelOwner();
 
     for (const t of mons) {
       t.el.classList.toggle('focus', st.focus === t.machine);
@@ -1889,7 +1992,8 @@ async function poll() {
 // into a wall. Only when something was actually moved off its real spot.
 function peerArrangements() {
   const out = {};
-  const sp = sharedPair();
+  const pairs = sharedPairs();
+  const sp = pairs[0];
   for (const machine of machines) {
     const tiles=mons.filter(t=>t.machine===machine.name);
     if (!tiles.length) continue;
@@ -1897,8 +2001,9 @@ function peerArrangements() {
     const sx=anchor.w/anchor.realW, sy=anchor.h/anchor.realH;
     const rects=[]; let moved=false;
     for (const tile of tiles) {
-      const x=Math.round(anchor.realX+(tile.x-anchor.x)/sx);
-      const y=Math.round(anchor.realY+(tile.y-anchor.y)/sy);
+      const paired = pairs.some(({a,b}) => a === tile || b === tile);
+      const x = paired ? tile.realX : Math.round(anchor.realX+(tile.x-anchor.x)/sx);
+      const y = paired ? tile.realY : Math.round(anchor.realY+(tile.y-anchor.y)/sy);
       moved ||= Math.abs(x-tile.realX)>1 || Math.abs(y-tile.realY)>1;
       rects.push({x,y,w:tile.realW,h:tile.realH});
     }

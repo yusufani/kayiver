@@ -117,7 +117,7 @@ pub struct CaptureCtl {
     /// Shared monitor this machine must NOT show right now: the cursor skips
     /// over this rect (never rests on it) so it can't sit on a screen that's
     /// physically displaying the other machine. None = no block.
-    pub blocked: RwLock<Option<Rect>>,
+    pub blocked: RwLock<Vec<Rect>>,
     /// Desktop edge that leads to the Android tablet, if placed. Crossing it
     /// hands control to the tablet (like a peer portal, but local).
     pub tablet_edge: RwLock<Option<Edge>>,
@@ -160,7 +160,7 @@ impl CaptureCtl {
             driven: AtomicBool::new(false),
             portals: RwLock::new(Vec::new()),
             shared_hotkey: AtomicBool::new(false),
-            blocked: RwLock::new(None),
+            blocked: RwLock::new(Vec::new()),
             tablet_edge: RwLock::new(None),
             mac_shortcuts: AtomicBool::new(true),
             fullscreen_lock: AtomicBool::new(false),
@@ -345,14 +345,16 @@ pub(crate) mod passive_macos;
 
 pub mod passive {
     use kayiver_core::proto::Rect;
-    pub fn show(_state: Option<(Rect, String)>) {
+    pub fn show_shared(_rects: Vec<Rect>) {
+        const MESSAGE: &str = "Bu ekran diğer bilgisayarı gösteriyor. Bu bilgisayara dönmek için monitör girişini ve Kayıver'daki ortak ekran grubunu değiştirin.";
         #[cfg(all(target_os = "windows", not(feature = "sim")))]
-        super::passive_windows::show(_state);
+        super::passive_windows::show(_rects, MESSAGE);
         #[cfg(all(target_os = "macos", not(feature = "sim")))]
-        super::passive_macos::show(_state);
+        super::passive_macos::show(_rects, MESSAGE);
         #[cfg(feature = "sim")]
-        super::sim::show_passive_notice(_state);
+        super::sim::show_passive_notice(_rects.first().map(|r| (*r, MESSAGE.into())));
     }
+
 }
 
 /// Cross-platform status indicator (system tray / menu bar). Implemented on
@@ -441,6 +443,11 @@ pub fn identified_monitors() -> Vec<(Option<String>, Rect)> {
 #[cfg(any(feature = "sim", not(any(target_os = "macos", target_os = "windows"))))]
 pub fn builtin_flags() -> Vec<bool> {
     monitors().iter().map(|_| false).collect()
+}
+
+#[cfg(any(feature = "sim", not(any(target_os = "macos", target_os = "windows"))))]
+pub fn monitor_details() -> Vec<kayiver_core::proto::MonitorDetails> {
+    Vec::new()
 }
 
 pub fn resolve_shared_local(sm: &kayiver_core::config::SharedMonitor) -> Option<(usize, Rect)> {

@@ -1,6 +1,6 @@
 //! The synchronous input decision point, shared by macOS, Windows and simulation.
 use kayiver_core::motion::{Location, Point, Stamp, Topology};
-use kayiver_core::proto::{InputEvent, MouseButton};
+use kayiver_core::proto::{InputEvent, MouseButton, Rect};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -32,6 +32,7 @@ pub enum Control {
 pub struct Navigation {
     pub machine: String,
     pub topology: Topology,
+    pub passive_routes: Vec<(Rect, String, Rect)>,
     pub location: Option<Location>,
     native_reference: Option<Point>,
     pub keys: HashSet<u16>,
@@ -50,6 +51,7 @@ impl Default for Navigation {
         Self {
             machine: String::new(),
             topology: Topology::default(),
+            passive_routes: Vec::new(),
             location: None,
             native_reference: None,
             control: Control::Local,
@@ -224,6 +226,27 @@ impl Navigation {
                 self.location = Some(at);
             }
         }
+        // With every local panel switched to the other computer, the first
+        // physical movement starts on the visible copy of its native panel.
+        let mut beginning_on_peer = false;
+        if self.location.is_none()
+            && matches!(self.control, Control::Local)
+            && !self.fullscreen_locked
+            && (dx != 0.0 || dy != 0.0)
+            && !self.topology.surfaces.iter().any(|s| s.machine == self.machine)
+        {
+            if let Some((local, peer, remote)) = self.passive_routes.iter().find(|(r, _, _)| {
+                r.w > 0 && r.h > 0 && native.x >= r.x as f64 && native.x < r.right() as f64
+                    && native.y >= r.y as f64 && native.y < r.bottom() as f64
+            }) {
+                let target = Point::new(
+                    remote.x as f64 + (native.x - local.x as f64) * remote.w as f64 / local.w as f64,
+                    remote.y as f64 + (native.y - local.y as f64) * remote.h as f64 / local.h as f64,
+                );
+                self.location = self.topology.locate(peer, target);
+                beginning_on_peer = self.location.is_some();
+            }
+        }
         if self.location.is_none() {
             // A clipped first report or an external/programmatic position is
             // not a failed handoff. Establish a native reference, never warp.
@@ -252,7 +275,7 @@ impl Navigation {
             return None;
         }
         super::motion_trace::record(&self.topology, at, delta, &step);
-        let handoff = was_remote || crosses_remote;
+        let handoff = was_remote || crosses_remote || beginning_on_peer;
         let mut location = step.location;
         if step.wall && !handoff {
             // The OS clips local walls itself. Its native position, including
