@@ -518,65 +518,55 @@ fn client_can_switch_the_shared_panel() {
 }
 
 #[test]
-fn three_shared_panels_switch_together_even_when_no_local_screen_is_visible() {
+fn ten_shared_panels_switch_together_even_when_no_local_screen_is_visible() {
+    use std::fmt::Write as _;
+    const SCREENS: usize = 10;
     let base = 28440;
-    let host_config = format!(
-        r#"name = "simhost"
-mode = "host"
-port = {base}
-
-[[peers]]
-name = "simwin"
-psk = "{PSK}"
-
-[shared_monitor]
-local_index = 1
-peer = "simwin"
-peer_index = 0
-local_rect = {{ x = 0, y = 0, w = 1280, h = 800 }}
-peer_rect = {{ x = 0, y = 0, w = 1600, h = 1000 }}
-
-[[shared_monitor_pairs]]
-local_index = 2
-peer = "simwin"
-peer_index = 1
-local_rect = {{ x = 1280, y = 0, w = 1280, h = 800 }}
-peer_rect = {{ x = 1600, y = 0, w = 1600, h = 1000 }}
-
-[[shared_monitor_pairs]]
-local_index = 3
-peer = "simwin"
-peer_index = 2
-local_rect = {{ x = 2560, y = 0, w = 1280, h = 800 }}
-peer_rect = {{ x = 3200, y = 0, w = 1600, h = 1000 }}
-"#
+    let mut host_config = format!(
+        "name = \"simhost\"\nmode = \"host\"\nport = {base}\n[[peers]]\nname = \"simwin\"\npsk = \"{PSK}\"\n"
     );
+    let mut host_monitors = Vec::new();
+    let mut client_monitors = Vec::new();
+    for index in 0..SCREENS {
+        let local_x = index * 1280;
+        let peer_x = index * 1600;
+        host_monitors.push(format!("{local_x},0,1280,800"));
+        client_monitors.push(format!("{peer_x},0,1600,1000"));
+        let table = if index == 0 { "[shared_monitor]" } else { "[[shared_monitor_pairs]]" };
+        writeln!(host_config, r#"
+{table}
+local_index = {index}
+peer = "simwin"
+peer_index = {index}
+local_rect = {{ x = {local_x}, y = 0, w = 1280, h = 800 }}
+peer_rect = {{ x = {peer_x}, y = 0, w = 1600, h = 1000 }}
+"#).unwrap();
+    }
     let mut host = Machine::spawn(
-        "host", &host_config, "0,0,1280,800;1280,0,1280,800;2560,0,1280,800", base + 1, "three-panels",
+        "host", &host_config, &host_monitors.join(";"), base + 1, "ten-panels",
     );
     let mut client = Machine::spawn(
-        "client", &client_cfg(base), "0,0,1600,1000;1600,0,1600,1000;3200,0,1600,1000",
-        base + 2, "three-panels",
+        "client", &client_cfg(base), &client_monitors.join(";"), base + 2, "ten-panels",
     );
     let blocked = |state: serde_json::Value| state["blocked_panels"].as_array().unwrap().len();
     wait_until("all client copies are passive", Duration::from_secs(10), || {
         let client_state = client.state();
-        client_state["navigation"]["surfaces"] == 3 && blocked(client_state) == 3
+        client_state["navigation"]["surfaces"].as_u64() == Some(SCREENS as u64) && blocked(client_state) == SCREENS
     });
     client.ctl(serde_json::json!({"op":"hotkey"}));
     wait_until("all host copies are passive and client copies are active", Duration::from_secs(10), || {
-        blocked(host.state()) == 3 && blocked(client.state()) == 0
+        blocked(host.state()) == SCREENS && blocked(client.state()) == 0
     });
-    host.ctl(serde_json::json!({"op":"warp","x":2900,"y":360}));
+    host.ctl(serde_json::json!({"op":"warp","x":11800,"y":360}));
     host.ctl(serde_json::json!({"op":"input_move","dx":20,"dy":0}));
-    wait_until("motion from the hidden third copy reaches the visible third panel", Duration::from_secs(5), || {
+    wait_until("motion from the hidden tenth copy reaches the visible tenth panel", Duration::from_secs(5), || {
         let state = client.state();
-        state["driven"] == true && state["cursor"][0].as_i64().is_some_and(|x| (3200..4800).contains(&x))
+        state["driven"] == true && state["cursor"][0].as_i64().is_some_and(|x| (14400..16000).contains(&x))
     });
     host.ctl(serde_json::json!({"op":"hotkey"}));
     wait_until("ownership returns to the host and releases forwarding", Duration::from_secs(10), || {
         let host_state = host.state();
-        host_state["forwarding"] == false && blocked(host_state) == 0 && blocked(client.state()) == 3
+        host_state["forwarding"] == false && blocked(host_state) == 0 && blocked(client.state()) == SCREENS
     });
 }
 

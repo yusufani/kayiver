@@ -392,6 +392,14 @@
     footer { padding:10px 12px; }
     #msg { flex-basis:100%; }
   }
+  #sharedManager { width:min(600px, calc(100% - 28px)); max-height:calc(100% - 40px); color:var(--text); background:var(--panel); border:1px solid var(--line2); border-radius:12px; padding:20px; }
+  #sharedManager::backdrop { background:rgba(0,0,0,.55); }
+  #sharedManager h2 { margin:0 0 14px; font-size:19px; }
+  #sharedManager select { color:var(--text); background:var(--bg2); border:1px solid var(--line2); border-radius:6px; padding:6px; width:100%; }
+  #shareRows { display:grid; gap:8px; margin:14px 0; }
+  #shareRows label { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.3fr); gap:10px; align-items:center; overflow-wrap:anywhere; }
+  #shareStatus { color:var(--muted); margin:10px 0; min-height:1.3em; }
+  #sharedManager .actions { display:flex; gap:8px; justify-content:flex-end; }
   #deviceList { display:flex; flex-shrink:0; flex-wrap:wrap; gap:8px; margin:0 14px; max-height:146px; overflow:auto; }
   .device-chip { display:flex; align-items:center; gap:8px; padding:5px 8px 5px 10px; border:1px solid var(--line2); border-radius:9px; background:var(--bg2); min-width:0; max-width:100%; }
   .device-chip .legdot { flex:none; }
@@ -452,6 +460,19 @@
 
 <button id="permissionsBanner" style="display:none"></button>
 <section id="deviceList" aria-label="Devices"></section>
+<dialog id="sharedManager" aria-labelledby="shareTitle">
+  <form id="sharedManagerForm">
+    <h2 id="shareTitle">Ortak ekranlar</h2>
+    <label for="shareComputer" id="shareComputerLabel">Diğer bilgisayar</label>
+    <select id="shareComputer"></select>
+    <div id="shareRows"></div>
+    <p id="shareStatus" role="status"></p>
+    <div class="actions">
+      <button id="shareCancel" type="button">Vazgeç</button>
+      <button id="shareSave" type="submit">Kaydet</button>
+    </div>
+  </form>
+</dialog>
 <dialog id="renameDialog">
   <form id="renameForm" method="dialog">
     <label for="renameInput" id="renameLabel">Device name</label>
@@ -480,6 +501,7 @@
 <footer>
   <div id="msg">drag each monitor; touching edges become crossings</div>
   <button id="save">Kaydet</button>
+  <button id="openSharedManager" type="button" class="dock-btn">Ortak ekranlar</button>
   <label class="snap-option"><input id="snapEnabled" type="checkbox" checked><span id="snapLabel">Hizalama yardımı</span></label>
   <span class="dock-sep"></span>
   <div id="ownerDock" style="display:flex;align-items:center;gap:8px;min-width:0"></div>
@@ -722,6 +744,8 @@ const COLORS = [
 let machines = [];     // {name, me, colorIdx}
 let mons = [];         // per-monitor tiles
 let sharedCfg = [];
+let sharedGroupPeer = null;
+let sharedGroupSize = 0;
 let sharedLive = {};
 let dockPanelOpen = false;
 let settings = {};
@@ -825,7 +849,7 @@ canvas.addEventListener('pointerdown', e => {
   const end=()=>{canvas.removeEventListener('pointermove',move);canvas.removeEventListener('pointerup',end);canvas.removeEventListener('pointercancel',end);refreshSnap();};
   canvas.addEventListener('pointermove',move);canvas.addEventListener('pointerup',end);canvas.addEventListener('pointercancel',end);
 });
-function stateSignature(s) { return JSON.stringify([s.machines.map(m => [m.name, m.me, m.monitors, m.builtin, m.monitor_details]), s.shared_monitors ?? s.shared_monitor,s.links]); }
+function stateSignature(s) { return JSON.stringify([s.machines.map(m => [m.name, m.me, m.monitors, m.builtin, m.monitor_details]), s.shared_monitors ?? s.shared_monitor,s.shared_group_peer,s.shared_group_size,s.links]); }
 
 let lastBuiltState = null; // kept so a window resize can re-fit the whole map
 function buildFromState(s) {
@@ -835,6 +859,8 @@ function buildFromState(s) {
   document.querySelectorAll('.mon').forEach(e => e.remove());
   sharedBtn.style.display = 'none'; candidate = null;
   sharedCfg = s.shared_monitors ?? (s.shared_monitor ? [s.shared_monitor] : []);
+  sharedGroupPeer = s.shared_group_peer ?? sharedCfg[0]?.peer ?? null;
+  sharedGroupSize = s.shared_group_size ?? sharedCfg.length;
 
   // Use the same anchor and name order for letters and colors on both machines.
   const anchor = s.label_anchor || s.machines[0]?.name;
@@ -1509,6 +1535,10 @@ function renderDeviceList() {
   const el = document.getElementById('deviceList');
   const english = lang === 'en';
   const rename = english ? 'Rename' : 'Ad değiştir';
+  const managerButton = document.getElementById('openSharedManager');
+  managerButton.textContent = (english ? 'Shared screens' : 'Ortak ekranlar') + ' (' + sharedGroupSize + ')';
+  managerButton.style.display = settings.mode === 'client' ? 'none' : '';
+  managerButton.disabled = machines.length < 2;
   el.setAttribute('aria-label', english ? 'Computers' : 'Bilgisayarlar');
   el.replaceChildren();
   for (const m of machines) {
@@ -1565,7 +1595,7 @@ function updateOverlap(dragged) {
       if (ratio >= OVERLAP_MIN && (!best || ratio > best.ratio)) {
         const cx = Math.max(a.x, b.x) + (Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) / 2;
         const cy = Math.max(a.y, b.y) + (Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y)) / 2;
-        const currentPeer = sharedCfg[0]?.peer;
+        const currentPeer = sharedGroupPeer;
         const switchingPeer = !!currentPeer && currentPeer !== b.machine;
         const replacing = switchingPeer || sharedCfg.some(p =>
           p.local_monitor === a.idx || (p.peer === b.machine && p.peer_monitor === b.idx)
@@ -1584,6 +1614,7 @@ function updateOverlap(dragged) {
 
 const replaceSharedDialog = document.getElementById('replaceSharedDialog');
 let pendingSharedChange = null;
+let pendingSharedGroup = null;
 
 async function applySharedCandidate(choice) {
   sharedBtn.disabled = true;
@@ -1598,8 +1629,12 @@ async function applySharedCandidate(choice) {
 
 replaceSharedDialog.addEventListener('close', () => {
   const choice = pendingSharedChange;
+  const group = pendingSharedGroup;
   pendingSharedChange = null;
-  if (choice && replaceSharedDialog.returnValue === 'replace') applySharedCandidate(choice);
+  pendingSharedGroup = null;
+  if (replaceSharedDialog.returnValue !== 'replace') return;
+  if (choice) applySharedCandidate(choice);
+  if (group) group();
 });
 
 sharedBtn.addEventListener('click', () => {
@@ -1620,6 +1655,119 @@ sharedBtn.addEventListener('click', () => {
   replaceSharedDialog.returnValue = '';
   replaceSharedDialog.showModal();
 });
+
+const sharedManager = document.getElementById('sharedManager');
+const shareComputer = document.getElementById('shareComputer');
+const shareRows = document.getElementById('shareRows');
+const shareStatus = document.getElementById('shareStatus');
+const shareSave = document.getElementById('shareSave');
+let editingSharedPeer = null;
+let savingSharedGroup = false;
+
+function screenLabel(tile) {
+  const display = tile.details?.name || tile.realW + ' × ' + tile.realH;
+  return tile.letter + ' · ' + display;
+}
+
+function updateSharedChoices() {
+  const picks = [...shareRows.querySelectorAll('select')];
+  const used = new Set(picks.map(pick => pick.value).filter(Boolean));
+  for (const pick of picks) {
+    for (const option of pick.options) {
+      option.disabled = option.value !== pick.value && used.has(option.value);
+    }
+  }
+  const en = lang === 'en';
+  const sameComputer = editingSharedPeer === shareComputer.value;
+  shareSave.disabled = savingSharedGroup || (!sameComputer && used.size === 0);
+  const unavailable = sameComputer ? sharedGroupSize - sharedCfg.length : 0;
+  shareStatus.textContent = (en ? 'Selected pairs: ' : 'Seçili çift: ') + used.size
+    + (unavailable > 0 ? (en ? ' · Saved but unavailable: ' : ' · Kayıtlı ama görünmeyen: ') + unavailable : '');
+}
+
+function renderSharedRows() {
+  const en = lang === 'en';
+  const remote = mons.filter(tile => tile.machine === shareComputer.value);
+  shareRows.replaceChildren();
+  for (const local of mons.filter(tile => tile.me)) {
+    const label = document.createElement('label');
+    const title = document.createElement('span');
+    title.textContent = screenLabel(local);
+    const pick = document.createElement('select');
+    pick.dataset.local = local.idx;
+    pick.add(new Option(en ? 'No shared screen' : 'Ortak değil', ''));
+    for (const tile of remote) pick.add(new Option(screenLabel(tile), tile.idx));
+    const current = sharedCfg.find(p => p.peer === shareComputer.value && p.local_monitor === local.idx);
+    if (current && remote.some(tile => tile.idx === current.peer_monitor)) pick.value = current.peer_monitor;
+    pick.addEventListener('change', updateSharedChoices);
+    label.append(title, pick);
+    shareRows.append(label);
+  }
+  updateSharedChoices();
+}
+
+document.getElementById('openSharedManager').addEventListener('click', () => {
+  editingSharedPeer = sharedGroupPeer;
+  const en = lang === 'en';
+  document.getElementById('shareTitle').textContent = en ? 'Shared screens' : 'Ortak ekranlar';
+  document.getElementById('shareComputerLabel').textContent = en ? 'Other computer' : 'Diğer bilgisayar';
+  document.getElementById('shareCancel').textContent = en ? 'Cancel' : 'Vazgeç';
+  shareSave.textContent = en ? 'Save' : 'Kaydet';
+  shareComputer.replaceChildren();
+  for (const machine of machines.filter(machine => !machine.me)) {
+    const count = mons.filter(tile => tile.machine === machine.name).length;
+    shareComputer.add(new Option(deviceName(machine.name) + ' · ' + count + (en ? ' screens' : ' ekran'), machine.name));
+  }
+  if (editingSharedPeer) shareComputer.value = editingSharedPeer;
+  if (!shareComputer.value) shareComputer.selectedIndex = 0;
+  renderSharedRows();
+  sharedManager.showModal();
+});
+document.getElementById('shareCancel').addEventListener('click', () => sharedManager.close());
+shareComputer.addEventListener('change', renderSharedRows);
+document.getElementById('sharedManagerForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  if (shareSave.disabled) return;
+  const peer = shareComputer.value;
+  const en = lang === 'en';
+  const changingComputer = !!editingSharedPeer && editingSharedPeer !== peer;
+  if (!changingComputer) { await saveSharedGroup(peer, false); return; }
+  document.getElementById('replaceSharedMessage').textContent = en
+    ? 'Replace the shared screens for ' + deviceName(editingSharedPeer) + '?'
+    : deviceName(editingSharedPeer) + ' ile kurulu ortak ekran grubunu değiştirmek ister misin?';
+  document.getElementById('replaceSharedCancel').textContent = en ? 'Cancel' : 'Vazgeç';
+  document.getElementById('replaceSharedConfirm').textContent = en ? 'Replace group' : 'Grubu değiştir';
+  pendingSharedGroup = () => saveSharedGroup(peer, true);
+  replaceSharedDialog.returnValue = '';
+  replaceSharedDialog.showModal();
+});
+
+async function saveSharedGroup(peer, changingComputer) {
+  savingSharedGroup = true;
+  shareSave.disabled = true;
+  try {
+    const me = machines.find(machine => machine.me);
+    const rect = tile => ({x:tile.realX, y:tile.realY, w:tile.realW, h:tile.realH});
+    const pairs = [...shareRows.querySelectorAll('select')].filter(pick => pick.value !== '').map(pick => {
+      const local_monitor = Number(pick.dataset.local);
+      const peer_monitor = Number(pick.value);
+      return {local_monitor, peer_monitor, local_rect:rect(tileOf(me.name, local_monitor)), peer_rect:rect(tileOf(peer, peer_monitor))};
+    });
+    const response = await fetch('/api/shared-group', {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({peer, pairs, expected_peer:editingSharedPeer, replace_group:!!changingComputer})
+    });
+    if (!response.ok) throw new Error(await response.text());
+    await refreshStateIfChanged();
+    sharedManager.close();
+    setMsg(t('sharedSaved'), 'ok');
+  } catch (error) {
+    shareStatus.textContent = t('saveFail') + error.message;
+  } finally {
+    savingSharedGroup = false;
+    shareSave.disabled = false;
+  }
+}
 
 function tileOf(machine, idx) { return mons.find(t => t.machine === machine && t.idx === idx); }
 

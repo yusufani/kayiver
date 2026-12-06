@@ -826,6 +826,10 @@ fn route(request_line: &str, body: &[u8]) -> (&'static str, &'static str, Vec<u8
             Ok(()) => ("200 OK", "text/plain", b"ok".to_vec()),
             Err(e) => ("400 Bad Request", "text/plain", e.to_string().into_bytes()),
         },
+        ("POST", "/api/shared-group") => match api_shared_group(body) {
+            Ok(()) => ("200 OK", "application/json", b"{}".to_vec()),
+            Err(e) => ("400 Bad Request", "text/plain", e.to_string().into_bytes()),
+        },
         ("GET", "/api/quickshare") => {
             let qs = live().lock().unwrap().quick_share.clone();
             let json = serde_json::to_string(&qs).unwrap_or_else(|_| "null".into());
@@ -1180,8 +1184,111 @@ fn api_set_shared(body: &[u8]) -> Result<()> {
 /// (macOS display lists are 1-based, Windows attached order is 0-based).
 /// Body {"remove":true,"local_monitor":N} removes one pair.
 /// Body {"clear":true} removes every pair.
+static EDIT_SHARED: Mutex<()> = Mutex::new(());
+
+#[derive(serde::Deserialize)]
+struct SharedGroupEdit {
+    peer: String,
+    expected_peer: Option<String>,
+    #[serde(default)]
+    replace_group: bool,
+    pairs: Vec<SharedPairPick>,
+}
+
+#[derive(serde::Deserialize)]
+struct SharedPairPick {
+    local_monitor: usize,
+    peer_monitor: usize,
+    local_rect: kayiver_core::proto::Rect,
+    peer_rect: kayiver_core::proto::Rect,
+}
+
+fn shared_group_peer(cfg: &Config) -> Option<&str> {
+    cfg.shared_monitor.configured().then(|| {
+        cfg.shared_monitor.peer.as_deref().or_else(|| cfg.peers.first().map(|p| p.name.as_str()))
+    }).flatten()
+}
+
+fn api_shared_group(body: &[u8]) -> Result<()> {
+    let edit: SharedGroupEdit = serde_json::from_slice(body).context("invalid shared group")?;
+    let _guard = EDIT_SHARED.lock().unwrap();
+    let mut cfg = Config::load_or_init()?;
+    let displays = crate::platform::identified_monitors();
+    let identities = live().lock().unwrap().peers.get(&edit.peer)
+        .map(|p| p.monitor_identities.clone()).unwrap_or_default();
+    update_shared_group(&mut cfg, edit, &displays, &identities)?;
+    cfg.save()?;
+    Ok(())
+}
+
+fn update_shared_group(
+    cfg: &mut Config,
+    edit: SharedGroupEdit,
+    displays: &[(Option<String>, kayiver_core::proto::Rect)],
+    identities: &[(String, kayiver_core::proto::Rect)],
+) -> Result<()> {
+    use kayiver_core::{config::{Mode, SharedMonitor}, layout::resolve_monitor};
+
+    anyhow::ensure!(cfg.mode == Mode::Host, "edit shared monitors on the host");
+    let previous_peer = shared_group_peer(cfg);
+    anyhow::ensure!(previous_peer == edit.expected_peer.as_deref(),
+        "the shared monitor group changed; reopen the editor and try again");
+    let new_peer = previous_peer.is_some_and(|peer| peer != edit.peer);
+    anyhow::ensure!(!new_peer || (edit.replace_group && !edit.pairs.is_empty()),
+        "choose a monitor pair and confirm before switching the shared group to a different computer");
+    let peer = cfg.peer(&edit.peer).context("unknown peer")?;
+    let peer_displays: Vec<_> = peer.screens.iter()
+        .map(|r| (monitor_id_for(identities, *r), *r)).collect();
+    let peer_is_mac = peer.os.as_deref() == Some("macos");
+    let mut seen_local = std::collections::HashSet::new();
+    let mut seen_peer = std::collections::HashSet::new();
+    let mut panels = Vec::with_capacity(edit.pairs.len());
+    for pair in edit.pairs {
+        let (local_id, local_rect) = displays.get(pair.local_monitor)
+            .filter(|(_, rect)| *rect == pair.local_rect)
+            .context("local monitor changed; reopen the editor and try again")?;
+        let (peer_id, peer_rect) = peer_displays.get(pair.peer_monitor)
+            .filter(|(_, rect)| *rect == pair.peer_rect)
+            .context("other computer's monitor changed; reopen the editor and try again")?;
+        anyhow::ensure!(seen_local.insert(*local_rect) && seen_peer.insert(*peer_rect),
+            "pair each monitor only once");
+        panels.push(SharedMonitor {
+            local_index: Some(pair.local_monitor as u32 + u32::from(cfg!(target_os = "macos"))),
+            local_id: local_id.clone(),
+            local_rect: Some(*local_rect),
+            peer: Some(edit.peer.clone()),
+            peer_index: Some(pair.peer_monitor as u32 + u32::from(peer_is_mac)),
+            peer_id: peer_id.clone(),
+            peer_rect: Some(*peer_rect),
+            ..Default::default()
+        });
+    }
+    if previous_peer == Some(edit.peer.as_str()) {
+        for existing in cfg.shared_panels() {
+            let local = resolve_monitor(displays, existing.local_id.as_deref(), existing.local_rect);
+            let id = (!identities.is_empty()).then_some(existing.peer_id.as_deref()).flatten();
+            let remote = resolve_monitor(&peer_displays, id, existing.peer_rect);
+            if (local.is_none() || remote.is_none())
+                && !local.is_some_and(|i| seen_local.contains(&displays[i].1))
+                && !remote.is_some_and(|i| seen_peer.contains(&peer_displays[i].1))
+            {
+                // The editor cannot remove a pairing whose panel it cannot show.
+                panels.push(existing.clone());
+            }
+        }
+    }
+    let mut panels = panels.into_iter();
+    let mut primary = panels.next().unwrap_or_default();
+    primary.hotkey = cfg.shared_monitor.hotkey;
+    if primary.configured() {
+        primary.last_owner = if new_peer { Some(cfg.name.clone()) } else { cfg.shared_monitor.last_owner.clone() };
+    }
+    cfg.shared_monitor = primary;
+    cfg.shared_monitor_pairs = panels.collect();
+    Ok(())
+}
+
 fn api_shared_config(body: &[u8]) -> Result<()> {
-    static EDIT_SHARED: Mutex<()> = Mutex::new(());
     let _guard = EDIT_SHARED.lock().unwrap();
     let v: serde_json::Value = serde_json::from_slice(body).context("invalid JSON")?;
     let mut cfg = Config::load_or_init()?;
@@ -1305,7 +1412,10 @@ fn api_state() -> Result<String> {
                     if let Some(primary) = v.get_mut("shared_monitor") { flip(primary); }
                     if let Some(panels) = v.get_mut("shared_monitors").and_then(|p| p.as_array_mut()) {
                         panels.retain(|p| p["peer"].as_str() == Some(cfg.name.as_str()));
-                        for panel in panels { flip(panel); }
+                        for panel in panels.iter_mut() { flip(panel); }
+                        let count = panels.len();
+                        v["shared_group_peer"] = (count != 0).then_some(host).into();
+                        v["shared_group_size"] = serde_json::Value::from(count);
                     }
                 }
                 return Ok(v.to_string());
@@ -1356,6 +1466,8 @@ fn api_state() -> Result<String> {
         "links": cfg.layout.links,
         "shared_monitor": shared.first(),
         "shared_monitors": shared,
+        "shared_group_peer": shared_group_peer(&cfg),
+        "shared_group_size": cfg.shared_panels().count(),
     }))?)
 }
 
@@ -1577,6 +1689,49 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn shared_group_saves_ten_pairs_without_replacing_existing_pairs_on_invalid_input() {
+        use kayiver_core::{config::{Mode, Peer}, proto::Rect};
+
+        let displays: Vec<_> = (0..10).map(|i| {
+            (Some(format!("local-{i}")), Rect { x: i * 1280, y: 0, w: 1280, h: 800 })
+        }).collect();
+        let remote: Vec<_> = (0..10).map(|i| {
+            (format!("remote-{i}"), Rect { x: i * 1600, y: 0, w: 1600, h: 1000 })
+        }).collect();
+        let make_edit = |count: usize, expected: Option<&str>| SharedGroupEdit {
+            peer: "win".into(),
+            expected_peer: expected.map(str::to_owned),
+            replace_group: false,
+            pairs: (0..count).map(|i| SharedPairPick {
+                local_monitor: i,
+                peer_monitor: i,
+                local_rect: displays[i].1,
+                peer_rect: remote[i].1,
+            }).collect(),
+        };
+        let mut cfg = Config {
+            name: "mac".into(),
+            mode: Mode::Host,
+            peers: vec![Peer {
+                name: "win".into(), psk: String::new(), addr: None,
+                addrs: vec![], last_good: None,
+                screens: remote.iter().map(|(_, r)| *r).collect(), os: Some("windows".into()),
+            }],
+            ..Default::default()
+        };
+        update_shared_group(&mut cfg, make_edit(2, None), &displays, &remote).unwrap();
+        update_shared_group(&mut cfg, make_edit(10, Some("win")), &displays, &remote).unwrap();
+        let mut invalid = make_edit(10, Some("win"));
+        invalid.pairs[9].peer_monitor = 8;
+        invalid.pairs[9].peer_rect = remote[8].1;
+        assert!(update_shared_group(&mut cfg, invalid, &displays, &remote).is_err());
+        let pairs: Vec<_> = cfg.shared_panels().collect();
+        assert_eq!(pairs.len(), 10);
+        assert_eq!(pairs[9].peer_id.as_deref(), Some("remote-9"));
+        assert_eq!(pairs[9].local_id.as_deref(), Some("local-9"));
+    }
 
     #[test]
     fn cursor_preview_uses_remote_surface_position_instead_of_native_parking() {
