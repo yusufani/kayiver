@@ -1188,6 +1188,7 @@ fn api_shared_config(body: &[u8]) -> Result<()> {
     anyhow::ensure!(cfg.mode == kayiver_core::config::Mode::Host, "edit shared monitors on the host");
     let mut panels: Vec<_> = cfg.shared_panels().cloned().collect();
     let displays = crate::platform::identified_monitors();
+    let mut switching_peer = false;
     let local_index = |p: &kayiver_core::config::SharedMonitor| {
         kayiver_core::layout::resolve_monitor(&displays, p.local_id.as_deref(), p.local_rect)
     };
@@ -1212,15 +1213,24 @@ fn api_shared_config(body: &[u8]) -> Result<()> {
             let peer_id = monitor_id_for(&identities, peer_rect);
             let primary_peer = cfg.shared_monitor.peer.as_deref()
                 .or_else(|| cfg.peers.first().map(|p| p.name.as_str()));
-            anyhow::ensure!(panels.is_empty() || primary_peer == Some(peer_name),
-                "shared panels must use the same pair of computers");
-            anyhow::ensure!(!panels.iter().any(|p| {
+            let conflicts = |p: &kayiver_core::config::SharedMonitor| {
                 local_index(p) == Some(local_pick) || match (&p.peer_id, &peer_id) {
                     (Some(existing), Some(selected)) => existing == selected,
                     _ => p.peer_rect == Some(peer_rect),
                 }
-            }),
-                "one of these monitors already belongs to a shared panel");
+            };
+            let replace_peer = v["replace_peer"].as_str();
+            anyhow::ensure!(replace_peer.is_none() || (!panels.is_empty() && replace_peer == primary_peer),
+                "the shared monitor group changed; review it and try again");
+            switching_peer = !panels.is_empty() && primary_peer != Some(peer_name);
+            if switching_peer {
+                anyhow::ensure!(replace_peer.is_some(),
+                    "confirm replacing the shared monitor group before selecting a different computer");
+                panels.clear();
+            } else if panels.iter().any(conflicts) {
+                anyhow::ensure!(replace_peer.is_some(), "confirm replacing the existing monitor pair");
+                panels.retain(|panel| !conflicts(panel));
+            }
             panels.push(kayiver_core::config::SharedMonitor {
                 local_index: Some(local_pick as u32 + u32::from(cfg!(target_os = "macos"))),
                 local_id,
@@ -1236,7 +1246,13 @@ fn api_shared_config(body: &[u8]) -> Result<()> {
     let mut panels = panels.into_iter();
     let mut primary = panels.next().unwrap_or_default();
     primary.hotkey = cfg.shared_monitor.hotkey;
-    primary.last_owner = if primary.configured() { cfg.shared_monitor.last_owner } else { None };
+    primary.last_owner = if switching_peer {
+        Some(cfg.name.clone())
+    } else if primary.configured() {
+        cfg.shared_monitor.last_owner
+    } else {
+        None
+    };
     cfg.shared_monitor = primary;
     cfg.shared_monitor_pairs = panels.collect();
     cfg.save()?;

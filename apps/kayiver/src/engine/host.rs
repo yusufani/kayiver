@@ -1283,6 +1283,15 @@ impl Router {
             SessionEvent::LayoutChanged => {
                 self.local_screens = platform::monitors();
                 self.ctl.update_bounds(platform::desktop_bounds());
+                if self.arbiter && self.shared_owner != self.cfg.name {
+                    let sm = self.shared.read().unwrap();
+                    let owner_valid = sm.configured()
+                        && shared_peer_name(&self.cfg, &sm).as_deref() == Some(&self.shared_owner);
+                    if !owner_valid {
+                        self.shared_owner.clone_from(&self.cfg.name);
+                        crate::ui::set_shared_owner(Some(self.shared_owner.clone()));
+                    }
+                }
                 self.refresh_shared_rects();
                 self.refresh_local_blocks();
                 self.refresh_portals();

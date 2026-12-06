@@ -399,12 +399,13 @@
   .device-chip small { white-space:nowrap; color:var(--muted); }
   .device-chip .screen-pick { min-width:24px; padding-inline:5px; }
   #monitorDetails { display:grid; gap:3px; margin-top:12px; color:var(--muted); font-size:12px; overflow-wrap:anywhere; }
-  .device-chip button, #renameDialog button, #renameDialog input { padding:5px 8px; font:inherit; font-size:12px; color:var(--text); background:var(--bg2); border:1px solid var(--line2); border-radius:6px; }
-  #renameDialog { width:min(360px, calc(100% - 24px)); color:var(--text); background:var(--panel); border:1px solid var(--line2); border-radius:12px; padding:20px; }
-  #renameDialog::backdrop { background:rgba(0,0,0,.55); }
+  .device-chip button, #renameDialog button, #renameDialog input, #replaceSharedDialog button { padding:5px 8px; font:inherit; font-size:12px; color:var(--text); background:var(--bg2); border:1px solid var(--line2); border-radius:6px; }
+  #renameDialog, #replaceSharedDialog { width:min(360px, calc(100% - 24px)); color:var(--text); background:var(--panel); border:1px solid var(--line2); border-radius:12px; padding:20px; }
+  #renameDialog::backdrop, #replaceSharedDialog::backdrop { background:rgba(0,0,0,.55); }
   #renameDialog label, #renameDialog small { display:block; margin-bottom:8px; }
   #renameDialog input { width:100%; margin:6px 0 12px; }
-  #renameDialog .actions { display:flex; justify-content:space-between; gap:8px; }
+  #renameDialog .actions, #replaceSharedDialog .actions { display:flex; justify-content:space-between; gap:8px; }
+  #replaceSharedDialog p { margin:0 0 16px; overflow-wrap:anywhere; }
   @media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; transition:none!important; } }
 </style>
 </head>
@@ -460,6 +461,15 @@
       <button id="renameReset" type="button">Use original</button>
       <button id="renameCancel" type="button">Cancel</button>
       <button id="renameSave" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="replaceSharedDialog" aria-labelledby="replaceSharedMessage">
+  <form method="dialog">
+    <p id="replaceSharedMessage"></p>
+    <div class="actions">
+      <button id="replaceSharedCancel" value="cancel" autofocus>Vazgeç</button>
+      <button id="replaceSharedConfirm" value="replace">Ortak ayarı değiştir</button>
     </div>
   </form>
 </dialog>
@@ -1008,7 +1018,7 @@ function makeTile(t) {
         t.x = a0.x + ddx; t.y = a0.y + ddy; clamp(t); pos(t);
         showSnapGuide(t);
       }
-      refreshSnap(); updateOverlap();
+      refreshSnap(); updateOverlap(panOnly ? null : t);
     };
     const up = (ev) => {
       group.forEach(g => g.el.classList.remove('dragging'));
@@ -1024,13 +1034,13 @@ function makeTile(t) {
       if (panOnly && moved) { pan.x += t.x - a0.x; pan.y += t.y - a0.y; }
       pos(t);
       savePositions();
-      refreshSnap(); updateOverlap();
+      refreshSnap(); updateOverlap(panOnly ? null : t);
       selectScreen(t);
     };
     const cancel = () => {
       start.forEach(s => { s.g.x=s.x; s.g.y=s.y; pos(s.g); s.g.el.classList.remove('dragging'); });
       el.removeEventListener('pointermove',move);el.removeEventListener('pointerup',up);el.removeEventListener('pointercancel',cancel);
-      hideSnapGuide();refreshSnap();updateOverlap();
+      hideSnapGuide();refreshSnap();updateOverlap(null);
     };
     el.addEventListener('pointermove', move);
     el.addEventListener('pointerup', up);
@@ -1540,45 +1550,75 @@ function interArea(a, b) {
   const h = Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y);
   return (w > 0 && h > 0) ? w * h : 0;
 }
-function updateOverlap() {
+function updateOverlap(dragged) {
   mons.forEach(t => t.el.classList.remove('overlap'));
   candidate = null;
-  if (settings.mode === 'client') { sharedBtn.style.display = 'none'; return; }
+  if (!dragged || settings.mode === 'client') { sharedBtn.style.display = 'none'; return; }
   let best = null;
   for (const a of mons) {
     if (!a.me) continue;
-    // The monitor already serving as the shared panel is taken — overlapping
-    // onto it isn't a "make shared" gesture, so its neighbours just attach.
-    if (sharedCfg.some(p => p.local_monitor === a.idx)) continue;
     for (const b of mons) {
-      if (b.me || b.machine === a.machine) continue;
-      if (sharedCfg.length && (b.machine !== sharedCfg[0].peer || sharedCfg.some(p => p.peer_monitor === b.idx))) continue;
+      if (b.me || b.el.style.display === 'none' || (dragged !== a && dragged !== b)) continue;
       const area = interArea(a, b);
       if (area <= 0) continue;
       const ratio = area / Math.min(a.w * a.h, b.w * b.h);
       if (ratio >= OVERLAP_MIN && (!best || ratio > best.ratio)) {
         const cx = Math.max(a.x, b.x) + (Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) / 2;
         const cy = Math.max(a.y, b.y) + (Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y)) / 2;
-        best = { meMon: a.idx, peer: b.machine, peerMon: b.idx, cx, cy, ratio, a, b };
+        const currentPeer = sharedCfg[0]?.peer;
+        const switchingPeer = !!currentPeer && currentPeer !== b.machine;
+        const replacing = switchingPeer || sharedCfg.some(p =>
+          p.local_monitor === a.idx || (p.peer === b.machine && p.peer_monitor === b.idx)
+        );
+        best = { meMon: a.idx, peer: b.machine, peerMon: b.idx, cx, cy, ratio, a, b, currentPeer, switchingPeer, replacing };
       }
     }
   }
   if (!best) { sharedBtn.style.display = 'none'; return; }
   candidate = best;
   best.a.el.classList.add('overlap'); best.b.el.classList.add('overlap');
-  sharedBtn.textContent = t('makeShared');
+  sharedBtn.textContent = t('makeShared') + ' · ' + best.a.letter + ' / ' + best.b.letter;
   sharedBtn.style.left = best.cx + 'px'; sharedBtn.style.top = best.cy + 'px';
   sharedBtn.style.display = 'block';
 }
 
-sharedBtn.addEventListener('click', async () => {
-  if (!candidate || sharedBtn.disabled) return;
+const replaceSharedDialog = document.getElementById('replaceSharedDialog');
+let pendingSharedChange = null;
+
+async function applySharedCandidate(choice) {
   sharedBtn.disabled = true;
-  const { meMon, peer, peerMon } = candidate;
+  const {meMon, peer, peerMon, currentPeer, replacing} = choice;
   try {
-    await saveSharedChange({ local_monitor: meMon, peer, peer_monitor: peerMon }, t('sharedSaved'));
+    const change = {local_monitor: meMon, peer, peer_monitor: peerMon};
+    if (replacing) change.replace_peer = currentPeer;
+    await saveSharedChange(change, t('sharedSaved'));
   } catch (error) { setMsg(t('saveFail') + error.message, 'err'); }
   finally { sharedBtn.disabled = false; }
+}
+
+replaceSharedDialog.addEventListener('close', () => {
+  const choice = pendingSharedChange;
+  pendingSharedChange = null;
+  if (choice && replaceSharedDialog.returnValue === 'replace') applySharedCandidate(choice);
+});
+
+sharedBtn.addEventListener('click', () => {
+  if (!candidate || sharedBtn.disabled) return;
+  if (!candidate.replacing) { applySharedCandidate(candidate); return; }
+  const {a, b, currentPeer, switchingPeer} = candidate;
+  const pair = a.letter + ' / ' + b.letter + ' · ' + deviceName(b.machine);
+  const english = lang === 'en';
+  document.getElementById('replaceSharedMessage').textContent = switchingPeer
+    ? (english
+      ? 'Replace the shared group with ' + deviceName(currentPeer) + ' and share ' + pair + '?'
+      : deviceName(currentPeer) + ' ile mevcut ortak ekran grubunu kaldırıp ' + pair + ' eşleşmesini ortak yapmak ister misin?')
+    : (english ? 'Replace the existing shared pair with ' + pair + '?'
+               : 'Mevcut ortak eşleşmeyi ' + pair + ' ile değiştirmek ister misin?');
+  document.getElementById('replaceSharedCancel').textContent = english ? 'Cancel' : 'Vazgeç';
+  document.getElementById('replaceSharedConfirm').textContent = english ? 'Replace and share' : 'Değiştir ve ortak yap';
+  pendingSharedChange = candidate;
+  replaceSharedDialog.returnValue = '';
+  replaceSharedDialog.showModal();
 });
 
 function tileOf(machine, idx) { return mons.find(t => t.machine === machine && t.idx === idx); }
