@@ -547,6 +547,10 @@ impl Router {
             .is_some_and(|host| host.name == name)
     }
 
+    fn host_connected(&self) -> bool {
+        self.sessions.lock().unwrap().keys().any(|name| self.host_is(name))
+    }
+
     fn request_shared_owner(&mut self, owner: &str) {
         if self.arbiter {
             self.set_shared_owner(owner);
@@ -714,6 +718,13 @@ impl Router {
     }
 
     fn refresh_local_blocks(&self) {
+        if !self.arbiter && !self.host_connected() {
+            // A disconnected host cannot display or receive Kayıver input.
+            // Release its shared copies locally without changing saved owners.
+            self.ctl.navigation.lock().unwrap().passive_routes.clear();
+            self.set_local_blocks(Vec::new());
+            return;
+        }
         let panels = self.configured_panels();
         let mut rects = Vec::new();
         let mut routes = Vec::new();
@@ -1360,7 +1371,10 @@ impl Router {
                 // in the router queue. Do not tear its control state down.
                 if self.session_exists(&name) { return; }
                 self.preset_peers.remove(&name);
-                if !self.arbiter && self.host_is(&name) { self.pending_presets.clear(); }
+                if !self.arbiter && self.host_is(&name) {
+                    self.pending_presets.clear();
+                    self.refresh_local_blocks();
+                }
                 if let Some(share) = crate::ui::get_quick_share() {
                     if share.peer == name && share.status == "pending" {
                         crate::ui::complete_quick_share_file(&name, share.id, false,
@@ -1563,8 +1577,20 @@ impl Router {
     }
 
     fn refresh_navigation(&mut self) {
-        if !self.arbiter { return; }
         use kayiver_core::motion::{Desk, SharedPanel, Topology};
+        if !self.arbiter {
+            if !self.host_connected() {
+                let monitors = platform::identified_monitors().into_iter().enumerate()
+                    .map(|(index, (id, rect))| (id.unwrap_or_else(|| format!("legacy-{index}")), rect))
+                    .collect();
+                let name = self.cfg.name.clone();
+                let desk = Desk { machine: name.clone(), monitors };
+                let mut nav = self.ctl.navigation.lock().unwrap();
+                let topology = Topology::compile(nav.topology.revision, &[desk], None, &[]);
+                nav.install(name, topology);
+            }
+            return;
+        }
         let mut local: Vec<_> = platform::identified_monitors().into_iter().enumerate()
             .map(|(index,(id,r))|(id.unwrap_or_else(||format!("legacy-{index}")),r)).collect();
         let configured = self.shared.read().unwrap().clone();

@@ -1040,6 +1040,38 @@ fn a_shared_entry_after_disconnect_does_not_freeze_capture() {
 }
 
 #[test]
+fn client_releases_shared_monitors_until_the_host_reconnects() {
+    let base = 29040;
+    let (host, mut client) = desk("offline-client-screens", base);
+    wait_until("client hides the host-owned shared copy", Duration::from_secs(5), || {
+        client.state()["blocked_panels"].as_array().is_some_and(|panels| panels.len() == 1)
+    });
+    let host_dir = host.cfg_dir.clone();
+    drop(host);
+    wait_until("client recovers both local screens", Duration::from_secs(5), || {
+        let state = client.state();
+        state["blocked_panels"] == serde_json::json!([])
+            && state["passive_notice"].is_null()
+            && state["portals"] == serde_json::json!([])
+            && state["navigation"]["surfaces"] == 2
+            && state["navigation"]["layout"]["surfaces"].as_array().is_some_and(|screens| {
+                screens.iter().all(|screen| screen["machine"] == "simwin")
+            })
+    });
+    client.ctl(serde_json::json!({"op":"warp","x":700,"y":-20}));
+    client.ctl(serde_json::json!({"op":"warp","x":700,"y":20}));
+    let state = client.state();
+    assert_eq!(state["forwarding"], false);
+    assert_eq!(state["cursor"], serde_json::json!([700, 20]));
+    assert!(client.config_text().contains(r#"last_owner = "simhost""#));
+
+    let _host = Machine::spawn_in("host", host_dir, HOST_MONS, base + 1);
+    wait_until("saved ownership is restored after reconnect", Duration::from_secs(10), || {
+        client.state()["blocked_panels"].as_array().is_some_and(|panels| panels.len() == 1)
+    });
+}
+
+#[test]
 fn accepted_reconnection_clears_connection_lost_after_forwarding() {
     let (mut host, mut client) = desk("linkrecovery", 27920);
     give_panel_to_client(&mut host);
