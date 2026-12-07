@@ -1556,12 +1556,13 @@ dependencies = [
 
 [[package]]
 name = "kayiver"
-version = "0.3.22-dev"
+version = "0.3.23-dev"
 dependencies = [
  "anyhow",
  "arboard",
  "clap",
  "dirs",
+ "dispatch2",
  "if-addrs 0.15.0",
  "image",
  "kayiver-core",
@@ -1584,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "kayiver-core"
-version = "0.3.22-dev"
+version = "0.3.23-dev"
 dependencies = [
  "base64",
  "dirs",

@@ -75,6 +75,7 @@ extern "C" {
     fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, value: i64);
     fn CGEventSetFlags(e: CGEventRef, flags: u64);
     fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventCreateCopy(event: CGEventRef) -> CGEventRef;
     fn CGEventCreateMouseEvent(source: CGEventSourceRef, ty: u32, pos: CGPoint, button: u32) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, keycode: u16, keydown: bool) -> CGEventRef;
     fn CGEventCreateScrollWheelEvent2(source: CGEventSourceRef, units: u32, wheel_count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
@@ -821,6 +822,9 @@ unsafe extern "C" fn tap_callback(_proxy: *mut c_void, etype: u32, event: CGEven
     }
 
     let ctl = state.ctl.clone();
+    // Local system-defined events belong to macOS. Converting one in the tap
+    // can enter AppKit's input-method machinery on the wrong thread.
+    if etype == ET_SYS_DEFINED && !ctl.forwarding.load(Ordering::SeqCst) { return event; }
     let moving = matches!(etype, ET_MOVED | ET_LEFT_DRAG | ET_RIGHT_DRAG | ET_OTHER_DRAG);
     if ctl.driven.load(Ordering::SeqCst) {
         if moving && (CGEventGetIntegerValueField(event, F_MOUSE_DELTA_X) != 0
@@ -988,8 +992,10 @@ unsafe extern "C" fn tap_callback(_proxy: *mut c_void, etype: u32, event: CGEven
                 None
             }
         }
-        ET_SYS_DEFINED => parse_media_event(event)
-            .and_then(|(vk, pressed)| keymap::native_to_hid(vk).map(|key| InputEvent::Key { key, pressed })),
+        ET_SYS_DEFINED => {
+            if forwarding { forward_media_event(event, ctl.clone(), state.tx.clone()); }
+            None
+        }
         _ => None,
     };
 
@@ -1000,7 +1006,7 @@ unsafe extern "C" fn tap_callback(_proxy: *mut c_void, etype: u32, event: CGEven
 }
 
 /// Extract media key (`0x0100 | nx_key`) and press state from an NSSystemDefined (type 14) event.
-unsafe fn parse_media_event(event: CGEventRef) -> Option<(u16, bool)> {
+unsafe fn parse_media_event(_main: objc2::MainThreadMarker, event: CGEventRef) -> Option<(u16, bool)> {
     use objc2::{class, msg_send, runtime::AnyObject};
     objc2::rc::autoreleasepool(|_| {
         let ns_event: *mut AnyObject = msg_send![class!(NSEvent), eventWithCGEvent: event];
@@ -1021,6 +1027,25 @@ unsafe fn parse_media_event(event: CGEventRef) -> Option<(u16, bool)> {
         };
         Some((0x0100 | nx_key, pressed))
     })
+}
+
+unsafe fn forward_media_event(event: CGEventRef, ctl: Arc<CaptureCtl>, tx: UnboundedSender<Captured>) {
+    let event = CGEventCreateCopy(event);
+    if event.is_null() { return; }
+    let event_ptr = event as usize;
+    let generation = ctl.navigation.lock().unwrap().generation;
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        let event = event_ptr as CGEventRef;
+        let parsed = objc2::MainThreadMarker::new().and_then(|main| parse_media_event(main, event));
+        CFRelease(event);
+        let Some((vk, pressed)) = parsed else { return };
+        let Some(key) = keymap::native_to_hid(vk) else { return };
+        let Ok(_motion) = ctl.motion_gate.try_lock() else { return };
+        let Ok(nav) = ctl.navigation.try_lock() else { return };
+        let current = nav.generation == generation && ctl.forwarding.load(Ordering::SeqCst);
+        drop(nav);
+        if current { super::capture_input(&ctl, &tx, InputEvent::Key { key, pressed }); }
+    });
 }
 
 
@@ -1226,7 +1251,7 @@ impl Injector {
             self.down_keys.retain(|&k| k != hid);
         }
         if vk >= 0x0100 {
-            unsafe {
+            dispatch2::DispatchQueue::main().exec_async(move || unsafe {
                 use objc2::{class, msg_send, runtime::AnyObject};
                 use objc2_foundation::NSPoint;
                 objc2::rc::autoreleasepool(|_| {
@@ -1254,7 +1279,7 @@ impl Injector {
                         }
                     }
                 });
-            }
+            });
             return;
         }
         unsafe {

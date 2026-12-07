@@ -326,7 +326,13 @@ fn run_shell(open_window_now: bool) -> Result<()> {
                     if preset_menu.append(&item).is_ok() { preset_items.push((item, preset.name)); }
                 }
                 preset_menu.set_enabled(!preset_items.is_empty());
-                tray.show_menu();
+                // Keep a retained status item, not a borrow of TrayIcon,
+                // while AppKit runs the menu's nested event loop.
+                if let (Some(status_item), Some(main)) = (tray.ns_status_item(), objc2::MainThreadMarker::new()) {
+                    if let Some(button) = unsafe { status_item.button(main) } {
+                        unsafe { button.performClick(None); }
+                    }
+                }
             }
             Event::UserEvent(UserEvent::Status { line, warn }) => {
                 #[cfg(not(feature = "sim"))]
