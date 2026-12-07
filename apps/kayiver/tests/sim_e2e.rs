@@ -485,24 +485,26 @@ fn owner_survives_host_restart() {
     });
 }
 
-/// Dial failures cannot clear a notice while the locally saved owner still
-/// makes this panel passive (including when no peer is reachable at startup).
+/// Starting a client offline leaves the shared screen usable, including
+/// after failed dials to the saved remote owner.
 #[test]
-fn passive_notice_survives_failed_dials() {
+fn client_keeps_local_panels_available_after_failed_dials() {
     let cfg = host_cfg(27620)
         .replace("mode = \"host\"", "mode = \"client\"")
         .replace("hotkey = true", "hotkey = true\nlast_owner = \"simwin\"")
         .replace("os = \"windows\"", "os = \"windows\"\naddr = \"127.0.0.1:27622\"");
-    let mut host = Machine::spawn("host", &cfg, HOST_MONS, 27621, "passivenotice");
-    wait_until("offline owner restores the passive panel", Duration::from_secs(5), || {
-        !host.state()["blocked"].is_null()
+    let mut client = Machine::spawn("host", &cfg, HOST_MONS, 27621, "offline-startup");
+    let state = client.state();
+    assert_eq!(state["blocked_panels"], serde_json::json!([]));
+    assert!(state["passive_notice"].is_null());
+
+    wait_until("client tries to reach the offline host", Duration::from_secs(10), || {
+        client.log_text().matches("connection failed").count() >= 2
     });
-    // Cover multiple connection failures and the reconnect backoff.
-    std::thread::sleep(Duration::from_secs(6));
-    assert!(host.log_text().contains("connection failed"), "must exercise the failed dial path");
-    let state = host.state();
-    assert_eq!(state["passive_notice"], state["blocked"], "failed dial hid a still-passive panel");
-    assert!(!state["passive_notice"].is_null());
+    let state = client.state();
+    assert_eq!(state["blocked_panels"], serde_json::json!([]));
+    assert!(state["passive_notice"].is_null());
+    assert!(client.config_text().contains(r#"last_owner = "simwin""#));
 }
 
 /// The headline of the symmetric engine: the machine that used to be a
