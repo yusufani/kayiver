@@ -109,6 +109,7 @@ pub struct CaptureCtl {
     pub tablet_forwarding: AtomicBool,
     /// Compatibility projection of Navigation::Driven for native suppression.
     pub driven: AtomicBool,
+    pub local_mouse_priority: LocalMousePriority,
     /// Derived status/prewarming data, never a crossing decision source.
     pub portals: RwLock<Vec<Edge>>,
     /// When set, Cmd/Ctrl+Alt+M is swallowed and reported as
@@ -158,6 +159,7 @@ impl CaptureCtl {
             forwarding: AtomicBool::new(false),
             tablet_forwarding: AtomicBool::new(false),
             driven: AtomicBool::new(false),
+            local_mouse_priority: LocalMousePriority::new(),
             portals: RwLock::new(Vec::new()),
             shared_hotkey: AtomicBool::new(false),
             blocked: RwLock::new(Vec::new()),
@@ -168,6 +170,49 @@ impl CaptureCtl {
             win_mods: RwLock::new((0xE0, 0xE3, 0xE0)), // ⌃→Ctrl ⌥→Win ⌘→Ctrl
             bounds: RwLock::new(bounds),
         }
+    }
+}
+
+/// While receiving remote input, a physical mouse report gives the local user
+/// a quiet period. Incoming frames check the deadline; nothing polls it.
+pub struct LocalMousePriority {
+    clock: std::time::Instant,
+    deadline_ms: std::sync::atomic::AtomicU64,
+    release_pending: AtomicBool,
+}
+
+impl LocalMousePriority {
+    const QUIET_MS: u64 = 500;
+
+    fn new() -> Self {
+        Self {
+            clock: std::time::Instant::now(),
+            deadline_ms: std::sync::atomic::AtomicU64::new(0),
+            release_pending: AtomicBool::new(false),
+        }
+    }
+
+    pub fn record(&self, tx: &tokio::sync::mpsc::UnboundedSender<Captured>) {
+        let now = self.clock.elapsed().as_millis() as u64;
+        let previous = self.deadline_ms.swap(now + Self::QUIET_MS, Ordering::SeqCst);
+        if previous <= now && !self.release_pending.swap(true, Ordering::SeqCst) {
+            let _ = tx.send(Captured::LocalMousePriority);
+        }
+    }
+
+    pub fn active(&self) -> bool {
+        let deadline = self.deadline_ms.load(Ordering::SeqCst);
+        deadline != 0 && self.clock.elapsed().as_millis() < u128::from(deadline)
+    }
+
+    pub fn take_release(&self) -> bool {
+        self.release_pending.load(Ordering::SeqCst)
+            && self.release_pending.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn clear(&self) {
+        self.deadline_ms.store(0, Ordering::SeqCst);
+        self.release_pending.store(false, Ordering::SeqCst);
     }
 }
 

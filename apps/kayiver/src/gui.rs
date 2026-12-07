@@ -18,8 +18,8 @@ use tao::platform::macos::{
     ActivationPolicy, EventLoopExtMacOS, EventLoopWindowTargetExtMacOS, WindowExtMacOS,
 };
 use tao::window::{Window, WindowBuilder};
-use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{TrayIcon, TrayIconBuilder};
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
+use tray_icon::{MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use wry::WebView;
 
 /// Full-color app logo at menu-bar retina size; preserve its brand colors.
@@ -63,6 +63,7 @@ draw();
 enum UserEvent {
     OpenEditor,
     Menu(MenuEvent),
+    OpenTrayMenu,
     /// Periodic status summary from the local API for the tray.
     Status { line: String, warn: bool },
     Maintenance,
@@ -171,6 +172,12 @@ fn run_shell(open_window_now: bool) -> Result<()> {
     MenuEvent::set_event_handler(Some(move |e| {
         let _ = proxy.send_event(UserEvent::Menu(e));
     }));
+    let tray_proxy = event_loop.create_proxy();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if matches!(event, TrayIconEvent::Enter { .. } | TrayIconEvent::Click { button_state: MouseButtonState::Up, .. }) {
+            let _ = tray_proxy.send_event(UserEvent::OpenTrayMenu);
+        }
+    }));
 
     // Feed the tray a status summary every few seconds (connection state,
     // latency, warnings) so problems are visible without opening the editor.
@@ -210,7 +217,8 @@ fn run_shell(open_window_now: bool) -> Result<()> {
         })?;
     }
 
-    let (tray, ids, status_item) = build_tray()?;
+    let (tray, ids, status_item, preset_menu) = build_tray()?;
+    let mut preset_items: Vec<(CheckMenuItem, String)> = Vec::new();
 
     // Register Quick Share notifier to deliver events to the GUI event loop.
     let qs_proxy = event_loop.create_proxy();
@@ -307,7 +315,18 @@ fn run_shell(open_window_now: bool) -> Result<()> {
                     let _ = crate::ui::local_api("POST", "/api/shared", Some(r#"{"owner":"toggle"}"#));
                 } else if m.id == ids.quit {
                     std::process::exit(0);
+                } else if let Some((_, name)) = preset_items.iter().find(|(item, _)| *item.id() == m.id) {
+                    crate::ui::apply_preset_from_menu(name.clone());
                 }
+            }
+            Event::UserEvent(UserEvent::OpenTrayMenu) => {
+                for (item, _) in preset_items.drain(..) { let _ = preset_menu.remove(&item); }
+                for preset in crate::ui::preset_menu_items() {
+                    let item = CheckMenuItem::new(&preset.name, true, preset.active, None);
+                    if preset_menu.append(&item).is_ok() { preset_items.push((item, preset.name)); }
+                }
+                preset_menu.set_enabled(!preset_items.is_empty());
+                tray.show_menu();
             }
             Event::UserEvent(UserEvent::Status { line, warn }) => {
                 #[cfg(not(feature = "sim"))]
@@ -383,17 +402,19 @@ fn focus_editor(target: &EventLoopWindowTarget<UserEvent>, window: &Window) {
     window.set_focus();
 }
 
-fn build_tray() -> Result<(TrayIcon, MenuIds, MenuItem)> {
+fn build_tray() -> Result<(TrayIcon, MenuIds, MenuItem, Submenu)> {
     let menu = Menu::new();
     let status = MenuItem::new("Fetching status…", false, None);
     let open = MenuItem::new("Kayıver'ı Aç", true, None);
     let toggle_shared = MenuItem::new("Toggle Shared Monitor\t⌘⌥M", true, None);
     let quit = MenuItem::new("Kayıver'dan Çık", true, None);
+    let preset_menu = Submenu::new("Hazır ayarlar", false);
     menu.append(&status)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&open)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&toggle_shared)?;
+    menu.append(&preset_menu)?;
     menu.append(&PredefinedMenuItem::separator())?;
     menu.append(&quit)?;
 
@@ -405,11 +426,13 @@ fn build_tray() -> Result<(TrayIcon, MenuIds, MenuItem)> {
 
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_menu_on_right_click(false)
         .with_tooltip("Kayıver")
         .with_icon(load_menubar_icon()?)
         .with_icon_as_template(false)
         .build()?;
-    Ok((tray, ids, status))
+    Ok((tray, ids, status, preset_menu))
 }
 
 fn load_menubar_icon() -> Result<tray_icon::Icon> {

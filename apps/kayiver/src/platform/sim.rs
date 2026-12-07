@@ -315,6 +315,14 @@ fn handle(cmd: serde_json::Value) -> serde_json::Value {
     let op = cmd.get("op").and_then(|o| o.as_str()).unwrap_or("");
     match op {
         "status" => serde_json::from_str(&crate::ui::api_status()).unwrap(),
+        "local_mouse" => {
+            if let Some((ctl, tx)) = capture_handles() {
+                if ctl.driven.load(Ordering::SeqCst) {
+                    ctl.local_mouse_priority.record(&tx);
+                }
+            }
+            ok
+        }
         "warp" => {
             let (x, y) = (
                 cmd["x"].as_i64().unwrap_or(0) as i32,

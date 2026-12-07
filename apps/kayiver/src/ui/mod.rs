@@ -44,6 +44,7 @@ pub struct PeerLive {
 /// Commands the editor (or `kayiver monitor`) sends to the running host router.
 pub enum UiCmd {
     SetSharedOwner(String),
+    SharedPreset { request: PresetRequest, reply: tokio::sync::oneshot::Sender<Result<()>> },
     /// Enter (true) or leave (false) tablet control: forward the keyboard/mouse
     /// to the connected Android device instead of the local desktop.
     TabletControl(bool),
@@ -58,6 +59,51 @@ pub enum UiCmd {
     QuickShareDismiss,
     /// A new peer was paired via the GUI; start dialing/connecting immediately.
     PeerPaired(String),
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PresetRequest {
+    Save(kayiver_core::config::SharedPreset),
+    Apply { name: String },
+    Delete { name: String },
+}
+
+pub fn validate_preset(preset: &kayiver_core::config::SharedPreset, cfg: &Config, peer: &str) -> Result<()> {
+    anyhow::ensure!(
+        !preset.name.is_empty() && preset.name.trim() == preset.name
+            && preset.name.chars().count() <= 48 && !preset.name.chars().any(char::is_control),
+        "invalid preset name"
+    );
+    let keys: std::collections::BTreeSet<_> = cfg.shared_panels().map(|panel| panel.preset_key(peer)).collect();
+    anyhow::ensure!(
+        !keys.is_empty() && keys.len() == cfg.shared_panels().count()
+            && preset.owners.keys().eq(keys.iter())
+            && preset.owners.values().all(|owner| owner == &cfg.name || owner == peer),
+        "the preset must assign every shared screen to one of its computers"
+    );
+    Ok(())
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct PresetMenuItem {
+    pub name: String,
+    pub active: bool,
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "windows", not(feature = "sim"))))]
+pub fn preset_menu_items() -> Vec<PresetMenuItem> {
+    let Ok((200, body)) = local_api("GET", "/api/presets", None) else { return Vec::new() };
+    serde_json::from_str(&body).unwrap_or_default()
+}
+
+#[cfg(any(target_os = "macos", all(target_os = "windows", not(feature = "sim"))))]
+pub fn apply_preset_from_menu(name: String) {
+    if let Ok(body) = serde_json::to_string(&PresetRequest::Apply { name }) {
+        if let Ok((code, message)) = local_api("POST", "/api/presets", Some(&body)) {
+            if code != 200 { warn!("could not apply preset: {message}"); }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -458,7 +504,15 @@ fn current_control_notice(notice: &Option<(String, std::time::Instant)>, now: st
 }
 
 pub fn url() -> String {
-    format!("http://127.0.0.1:{UI_PORT}")
+    format!("http://127.0.0.1:{}", editor_port())
+}
+
+fn editor_port() -> u16 {
+    #[cfg(feature = "sim")]
+    if let Some(port) = std::env::var("KAYIVER_SIM_UI").ok().and_then(|value| value.parse().ok()) {
+        return port;
+    }
+    UI_PORT
 }
 
 /// A one-shot crossing signal for the on-screen overlay animation: the edge the
@@ -486,7 +540,7 @@ pub fn take_cross_flash() -> u8 {
 /// Used by the CLI (`kayiver monitor`) and the macOS menu-bar shell.
 pub fn local_api(method: &str, path: &str, body: Option<&str>) -> anyhow::Result<(u16, String)> {
     use std::io::{Read, Write};
-    let addr = format!("127.0.0.1:{UI_PORT}");
+    let addr = format!("127.0.0.1:{}", editor_port());
     let mut stream = std::net::TcpStream::connect_timeout(
         &addr.parse().unwrap(),
         std::time::Duration::from_secs(2),
@@ -511,9 +565,10 @@ pub fn local_api(method: &str, path: &str, body: Option<&str>) -> anyhow::Result
 pub async fn serve_forever() -> Result<()> {
     // Localhost: the editor writes to the local config and is not reachable
     // from the network by default.
-    let listener = TcpListener::bind(("127.0.0.1", UI_PORT))
+    let port = editor_port();
+    let listener = TcpListener::bind(("127.0.0.1", port))
         .await
-        .with_context(|| format!("ui port {UI_PORT} busy"))?;
+        .with_context(|| format!("ui port {port} busy"))?;
 
     // Opt-in LAN listener (mobile companion): same routes, one port up, and
     // every request must present the bearer token from the config.
@@ -558,7 +613,7 @@ pub fn run(open_browser: bool) -> Result<()> {
     rt.block_on(async {
         let url = url();
         // If a running `kayiver run` already serves the editor, just open it.
-        if TcpStream::connect(("127.0.0.1", UI_PORT)).await.is_ok() {
+        if TcpStream::connect(("127.0.0.1", editor_port())).await.is_ok() {
             tracing::info!("kayiver layout editor (served by the running kayiver): {url}");
             if open_browser {
                 open_in_browser(&url);
@@ -587,7 +642,7 @@ static EDITOR_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 pub fn take_editor_request() -> bool { EDITOR_REQUEST.swap(false,std::sync::atomic::Ordering::SeqCst) }
 
 pub(crate) fn open_in_browser(url: &str) {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", not(feature = "sim")))]
     if std::env::var("USERNAME").is_ok_and(|name| name.eq_ignore_ascii_case("SYSTEM")) {
         if let Err(e) = crate::platform::launch_editor_in_user_session() {
             warn!("could not open layout in the signed-in user's session: {e:#}");
@@ -759,7 +814,32 @@ async fn handle(mut stream: TcpStream, required_token: Option<String>) -> Result
         && request_line.split_whitespace().take(2).eq(["POST", "/api/permissions"]);
     let (status, ctype, payload) = if remote_permission_action {
         ("403 Forbidden", "text/plain", b"permission actions must be performed on this machine".to_vec())
-    } else { route(&request_line, &body) };
+    } else if request_line.split_whitespace().take(2).eq(["POST", "/api/presets"]) {
+        if required_token.is_some() {
+            ("403 Forbidden", "text/plain", b"preset actions are local only".to_vec())
+        } else if !headers.iter().any(|(key, value)| key == "content-type"
+            && value.split(';').next().is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json")))
+        {
+            ("415 Unsupported Media Type", "text/plain", b"expected JSON".to_vec())
+        } else {
+            match submit_preset(&body).await {
+                Ok(()) => ("200 OK", "text/plain", b"ok".to_vec()),
+                Err(error) => ("400 Bad Request", "text/plain", error.to_string().into_bytes()),
+            }
+        }
+    } else if request_line.split_whitespace().next() == Some("GET") {
+        // A native display query can wait for the desktop. Keep it off the
+        // editor's async workers so other connections can still be served.
+        let path = request_line.split_whitespace().nth(1);
+        match path {
+            Some("/api/state" | "/api/status" | "/api/cursor" | "/api/permissions" | "/api/presets") => {
+                tokio::task::spawn_blocking(move || route(&request_line, &body)).await?
+            }
+            _ => route(&request_line, &body),
+        }
+    } else {
+        route(&request_line, &body)
+    };
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         payload.len()
@@ -785,6 +865,10 @@ fn route(request_line: &str, body: &[u8]) -> (&'static str, &'static str, Vec<u8
         ("GET", "/api/state") => match api_state() {
             Ok(json) => ("200 OK", "application/json", json.into_bytes()),
             Err(e) => ("500 Internal Server Error", "text/plain", e.to_string().into_bytes()),
+        },
+        ("GET", "/api/presets") => match api_preset_menu() {
+            Ok(body) => ("200 OK", "application/json", body.into_bytes()),
+            Err(error) => ("500 Internal Server Error", "text/plain", error.to_string().into_bytes()),
         },
         ("GET", "/api/permissions") => ("200 OK", "application/json", crate::platform::permissions_status().to_string().into_bytes()),
         ("POST", "/api/permissions") => match api_permissions(body) {
@@ -1177,6 +1261,29 @@ fn api_set_shared(body: &[u8]) -> Result<()> {
     Ok(())
 }
 
+async fn submit_preset(body: &[u8]) -> Result<()> {
+    let request = serde_json::from_slice(body).context("invalid preset request")?;
+    let (reply, result) = tokio::sync::oneshot::channel();
+    anyhow::ensure!(send_cmd(UiCmd::SharedPreset { request, reply }), "host not running");
+    tokio::time::timeout(std::time::Duration::from_secs(2), result).await
+        .context("preset request timed out")?.context("host not running")?
+}
+
+fn api_preset_menu() -> Result<String> {
+    let state: serde_json::Value = serde_json::from_str(&api_state()?)?;
+    let owners: std::collections::BTreeMap<_, _> = state["shared_monitors"].as_array().into_iter()
+        .flatten().filter_map(|panel| Some((panel["key"].as_str()?, panel["owner"].as_str()?))).collect();
+    let choices: Vec<_> = state["shared_presets"].as_array().into_iter().flatten().filter_map(|preset| {
+        let name = preset["name"].as_str()?;
+        let saved = preset["owners"].as_object()?;
+        if owners.is_empty() || saved.len() != owners.len()
+            || !saved.keys().all(|key| owners.contains_key(key.as_str())) { return None; }
+        let active = saved.iter().all(|(screen, owner)| owners.get(screen.as_str()).copied() == owner.as_str());
+        Some(serde_json::json!({ "name": name, "active": active }))
+    }).collect();
+    Ok(serde_json::to_string(&choices)?)
+}
+
 /// POST /api/shared-config — add a pair of displays to the shared group.
 /// Body: {"local_monitor":N, "peer":"name", "peer_monitor":M, "hotkey":bool}
 /// where the monitor fields are 0-based editor picks (order of the machine's
@@ -1457,6 +1564,8 @@ fn api_state() -> Result<String> {
             "local_monitor": local_pick,
             "peer": peer_name,
             "peer_monitor": peer_pick,
+            "key": panel.preset_key(peer_name),
+            "owner": panel.last_owner.as_deref().or(cfg.shared_monitor.last_owner.as_deref()).unwrap_or(&cfg.name),
             "hotkey": cfg.shared_monitor.hotkey,
         }))
     }).collect();
@@ -1466,6 +1575,7 @@ fn api_state() -> Result<String> {
         "links": cfg.layout.links,
         "shared_monitor": shared.first(),
         "shared_monitors": shared,
+        "shared_presets": cfg.shared_presets,
         "shared_group_peer": shared_group_peer(&cfg),
         "shared_group_size": cfg.shared_panels().count(),
     }))?)
@@ -1480,15 +1590,15 @@ fn api_permissions(body: &[u8]) -> Result<()> {
 pub(crate) fn api_status() -> String {
     // Never hold the UI mutex while acquiring capture locks.
     let capture = live().lock().unwrap().capture.clone();
-    let capture = capture.as_ref().map(|ctl| {
+    let capture = capture.as_ref().and_then(|ctl| {
         // Native APIs may synchronize with mouse hooks. Never call them while
         // holding the gate those hooks acquire. Logical fields remain one
         // consistent snapshot; the native cursor is a separate diagnostic.
         let native_cursor=crate::platform::cursor_pos();
-        let _motion=ctl.motion_gate.lock().unwrap();
-        serde_json::json!({
+        let _motion = ctl.motion_gate.try_lock().ok()?;
+        let nav = ctl.navigation.try_lock().ok()?;
+        Some(serde_json::json!({
             "navigation": ({
-                let nav=ctl.navigation.lock().unwrap();
                 let control=match &nav.control {crate::platform::navigation::Control::Local=>"local",crate::platform::navigation::Control::Remote(_)=>"remote",crate::platform::navigation::Control::Driven(_)=>"driven",crate::platform::navigation::Control::Recovering=>"recovering"};
                 serde_json::json!({"revision":nav.topology.revision,"generation":nav.generation,"sequence":nav.sequence,"control":control,"location":nav.location,"surfaces":nav.topology.surfaces.len(),"seams":nav.topology.seams.len()})
             }),
@@ -1507,12 +1617,11 @@ pub(crate) fn api_status() -> String {
             "forwarding": ctl.forwarding.load(std::sync::atomic::Ordering::SeqCst),
             "driven": ctl.driven.load(std::sync::atomic::Ordering::SeqCst),
             "portals": *ctl.portals.read().unwrap(),
-        })});
-    let s = live().lock().unwrap();
-    let peers: HashMap<&String, serde_json::Value> = s
-        .peers
-        .iter()
-        .map(|(name, p)| {
+        }))
+    });
+    let state = {
+        let s = live().lock().unwrap();
+        let peers: HashMap<&String, serde_json::Value> = s.peers.iter().map(|(name, p)| {
             (name, serde_json::json!({
                 "connected": p.connected,
                 "rtt_ms": p.rtt_ms,
@@ -1523,12 +1632,26 @@ pub(crate) fn api_status() -> String {
             }))
         })
         .collect();
+        serde_json::json!({
+            "running": s.running,
+            "focus": s.focus,
+            "peers": peers,
+            "link_error": s.link_error,
+            "control_notice": current_control_notice(&s.control_notice, std::time::Instant::now()),
+            "shared": {
+                "configured": s.shared_configured,
+                "peer": s.shared_peer,
+                "owner": s.shared_owner,
+                "error": s.shared_error,
+            },
+        })
+    };
     let port = kayiver_core::config::Config::load_or_init().map(|c| c.port).unwrap_or(24817);
     let host_addrs: Vec<serde_json::Value> = host_candidate_addrs(port)
         .into_iter()
         .map(|(addr, label)| serde_json::json!({ "addr": addr, "label": label }))
         .collect();
-    serde_json::json!({
+    let mut status = serde_json::json!({
         "clipboard": crate::engine::clipsync::status(),
         "version": env!("CARGO_PKG_VERSION"),
         "input_queue":crate::engine::host::input_queue_status(),
@@ -1546,20 +1669,12 @@ pub(crate) fn api_status() -> String {
             #[cfg(not(all(target_os="windows",not(feature="sim"))))] {serde_json::Value::Null}
         }),
         "capture": capture,
-        "running": s.running,
-        "focus": s.focus,
-        "peers": peers,
         "host_addrs": host_addrs,
-        "link_error": s.link_error,
-        "control_notice": current_control_notice(&s.control_notice, std::time::Instant::now()),
-        "shared": {
-            "configured": s.shared_configured,
-            "peer": s.shared_peer,
-            "owner": s.shared_owner,
-            "error": s.shared_error,
-        },
-    })
-    .to_string()
+    });
+    if let (Some(status), serde_json::Value::Object(state)) = (status.as_object_mut(), state) {
+        status.extend(state);
+    }
+    status.to_string()
 }
 
 /// The live preview uses the same cursor owner and position as capture, not a
@@ -1580,9 +1695,13 @@ fn api_cursor() -> String {
     let (capture,focus)={let s=live().lock().unwrap();(s.capture.clone(),s.focus.clone())};
     if let Some(ctl)=capture {
         let (x,y)=crate::platform::cursor_pos();
-        let _gate=ctl.motion_gate.lock().unwrap();
+        let Ok(_gate) = ctl.motion_gate.try_lock() else {
+            return serde_json::json!({"visible": false}).to_string();
+        };
         if ctl.tablet_forwarding.load(std::sync::atomic::Ordering::SeqCst) {return serde_json::json!({"focus":"tablet","machine":"tablet","visible":true}).to_string();}
-        let nav=ctl.navigation.lock().unwrap();
+        let Ok(nav) = ctl.navigation.try_lock() else {
+            return serde_json::json!({"visible": false}).to_string();
+        };
         return cursor_snapshot(&nav,kayiver_core::motion::Point::new(x as f64,y as f64)).to_string();
     }
     let (x,y)=crate::platform::cursor_pos();
@@ -1759,6 +1878,31 @@ mod tests {
         assert_eq!(status, "200 OK");
         assert!(ctype.starts_with("text/html"));
         assert!(String::from_utf8_lossy(&body).contains("Kayıver"));
+    }
+
+    #[test]
+    fn editor_polling_responds_while_input_owns_the_motion_gate() {
+        let ctl = std::sync::Arc::new(crate::platform::CaptureCtl::new(
+            kayiver_core::proto::Rect { x: 0, y: 0, w: 1920, h: 1080 },
+        ));
+        let previous = live().lock().unwrap().capture.replace(ctl.clone());
+        let gate = ctl.motion_gate.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let (_, _, status) = route("GET /api/status HTTP/1.1", b"");
+            let (_, _, cursor) = route("GET /api/cursor HTTP/1.1", b"");
+            let _ = tx.send((status, cursor));
+        });
+
+        let response = rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(gate);
+        worker.join().unwrap();
+        live().lock().unwrap().capture = previous;
+        let (status, cursor) = response.expect("editor polling waited for the motion gate");
+        let status: serde_json::Value = serde_json::from_slice(&status).unwrap();
+        let cursor: serde_json::Value = serde_json::from_slice(&cursor).unwrap();
+        assert_eq!(status.get("capture"), Some(&serde_json::Value::Null));
+        assert_eq!(cursor["visible"], false);
     }
 
     #[test]

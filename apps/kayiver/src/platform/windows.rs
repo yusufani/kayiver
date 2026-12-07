@@ -856,7 +856,7 @@ pub fn doctor_permissions() {
 
 pub fn warp_cursor(x: i32, y: i32) {
     unsafe {
-        let _ = SetCursorPos(x, y);
+        let _ = set_cursor_position(x, y);
     }
     rebase_native_capture();
     if let Some(s) = STATE.get() {
@@ -905,6 +905,19 @@ struct CapState {
 }
 
 static STATE: OnceLock<CapState> = OnceLock::new();
+static CURSOR_WARP: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+
+unsafe fn set_cursor_position(x: i32, y: i32) -> windows::core::Result<()> {
+    // SetCursorPos can produce an unflagged hook report. Keep its coordinates
+    // until the next report, without holding the lock across the native API.
+    let driven = STATE.get().is_some_and(|state| state.ctl.driven.load(Ordering::SeqCst));
+    if driven { *CURSOR_WARP.lock().unwrap() = Some((x, y)); }
+    let result = SetCursorPos(x, y);
+    if driven && result.is_err() {
+        CURSOR_WARP.lock().unwrap().take();
+    }
+    result
+}
 
 pub fn start_capture(ctl: Arc<CaptureCtl>, tx: UnboundedSender<Captured>) -> Result<()> {
     if STATE
@@ -951,16 +964,30 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
-    // SetCursorPos notifications need not carry the injected flag. While
-    // Driven we swallow physical/warp echoes without waiting on capture:
-    // a diagnostic or handoff may own that gate while querying native state.
-    // Recheck under the gate below to cover a concurrent Local -> Driven.
-    if state.ctl.driven.load(Ordering::SeqCst) {return LRESULT(1);}
+    if state.ctl.driven.load(Ordering::SeqCst) {
+        let warp = msg == WM_MOUSEMOVE
+            && CURSOR_WARP.lock().unwrap().take() == Some((info.pt.x, info.pt.y));
+        if msg == WM_MOUSEMOVE && !warp {
+            state.ctl.local_mouse_priority.record(&state.tx);
+        }
+        return if !warp && state.ctl.local_mouse_priority.active() {
+            CallNextHookEx(None, code, wparam, lparam)
+        } else {
+            LRESULT(1)
+        };
+    }
 
     let _motion=state.ctl.motion_gate.lock().unwrap();
     let forwarding = state.ctl.forwarding.load(Ordering::SeqCst);
     if msg==WM_MOUSEMOVE {
-        if state.ctl.driven.load(Ordering::SeqCst) {return LRESULT(1);}
+        if state.ctl.driven.load(Ordering::SeqCst) {
+            if CURSOR_WARP.lock().unwrap().take() == Some((info.pt.x, info.pt.y)) {
+                return LRESULT(1);
+            }
+            state.ctl.local_mouse_priority.record(&state.tx);
+            drop(_motion);
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
         let point=(info.pt.x,info.pt.y);
         let parked=if forwarding {Some(*state.park.lock().unwrap())}else{None};
         let (dx,dy)=state.last_native.lock().unwrap().consume(point,parked);
@@ -973,7 +1000,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     *state.park.lock().unwrap()=(r.x+r.w/2,r.y+r.h/2);
                 }
                 let park=*state.park.lock().unwrap();
-                let _=SetCursorPos(park.0,park.1);
+                let _=set_cursor_position(park.0,park.1);
             } else {
                 state.last_native.lock().unwrap().rebase(cursor_pos());
             }
@@ -1043,6 +1070,9 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
         }
     }
 
+    if state.ctl.driven.load(Ordering::SeqCst) && state.ctl.local_mouse_priority.active() {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
     let _gate=state.ctl.motion_gate.lock().unwrap();
     let forwarding=state.ctl.forwarding.load(Ordering::SeqCst);
 
@@ -1373,6 +1403,9 @@ impl NativeInjector {
     // Buttons use the current native cursor on this backend.
     pub fn rebase_position(&mut self, _x: i32, _y: i32) {}
     pub fn mouse_to(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> bool {
+        if STATE.get().is_some_and(|state| state.ctl.local_mouse_priority.active()) {
+            return true;
+        }
         self.wake_display();
         let absolute = dx == 0 && dy == 0;
         let now=Instant::now();
@@ -1394,12 +1427,12 @@ impl NativeInjector {
             // Steady absolute motion uses exact placement. Native pointer
             // events restore Terminal after typing/idle and remain enabled
             // for every drag/raw-input movement. No position is discarded.
-            if !absolute || !sent { if SetCursorPos(x,y).is_err() { return false; } }
+            if !absolute || !sent { if set_cursor_position(x,y).is_err() { return false; } }
             let mut actual = POINT::default();
             if GetCursorPos(&mut actual).is_err() { return false; }
             if absolute && (actual.x != x || actual.y != y) {
                 INJECTION_METRICS.position_fallbacks.fetch_add(1, Ordering::Relaxed);
-                if SetCursorPos(x,y).is_err() || GetCursorPos(&mut actual).is_err() { return false; }
+                if set_cursor_position(x,y).is_err() || GetCursorPos(&mut actual).is_err() { return false; }
                 if (i64::from(actual.x)-i64::from(x)).abs()>4 || (i64::from(actual.y)-i64::from(y)).abs()>4 {
                     self.log_issue(format!("cursor landing clipped: requested=({x},{y}) actual=({},{})", actual.x,actual.y));
                     rebase_native_capture_at((actual.x,actual.y));

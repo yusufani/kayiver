@@ -821,6 +821,16 @@ unsafe extern "C" fn tap_callback(_proxy: *mut c_void, etype: u32, event: CGEven
     }
 
     let ctl = state.ctl.clone();
+    let moving = matches!(etype, ET_MOVED | ET_LEFT_DRAG | ET_RIGHT_DRAG | ET_OTHER_DRAG);
+    if ctl.driven.load(Ordering::SeqCst) {
+        if moving && (CGEventGetIntegerValueField(event, F_MOUSE_DELTA_X) != 0
+            || CGEventGetIntegerValueField(event, F_MOUSE_DELTA_Y) != 0
+            || CGEventGetDoubleValueField(event, 170) != 0.0
+            || CGEventGetDoubleValueField(event, 171) != 0.0) {
+            ctl.local_mouse_priority.record(&state.tx);
+        }
+        if ctl.local_mouse_priority.active() { return event; }
+    }
     let _motion = ctl.motion_gate.lock().unwrap();
     let forwarding = ctl.forwarding.load(Ordering::SeqCst);
     if ctl.driven.load(Ordering::SeqCst) {
@@ -835,7 +845,7 @@ unsafe extern "C" fn tap_callback(_proxy: *mut c_void, etype: u32, event: CGEven
         super::capture_macos_modifiers(&ctl,&state.tx,CGEventGetFlags(event));
     }
 
-    if etype == ET_MOVED || etype == ET_LEFT_DRAG || etype == ET_RIGHT_DRAG || etype == ET_OTHER_DRAG {
+    if moving {
         if ctl.driven.load(Ordering::SeqCst) {return std::ptr::null_mut();}
         let p=CGEventGetLocation(event);
         {

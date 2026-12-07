@@ -7,7 +7,7 @@
 
 #![allow(non_snake_case)]
 
-use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, Ordering};
 use std::sync::OnceLock;
 
 use windows::core::PCWSTR;
@@ -16,24 +16,31 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
     NOTIFYICONDATAW, NOTIFYICONDATAW_0, NIIF_INFO, NIIF_WARNING,
+    NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DispatchMessageW,
     GetCursorPos, GetMessageW, LoadIconW, PostQuitMessage, RegisterClassW, SetForegroundWindow,
     TrackPopupMenu, TranslateMessage, HICON, HMENU, IDI_APPLICATION, MF_STRING, MSG,
-    TPM_BOTTOMALIGN, TPM_RIGHTALIGN, WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
+    TPM_BOTTOMALIGN, TPM_RIGHTALIGN, WM_APP, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
+    KillTimer, SetTimer, MF_CHECKED, MF_SEPARATOR, TPM_NONOTIFY, TPM_RETURNCMD,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_TIMER,
     WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 
 const WM_TRAY: u32 = WM_APP + 1;
 const ID_OPEN: usize = 1001;
 const ID_QUIT: usize = 1002;
+const ID_PRESET: usize = 1100;
+const HOVER_TIMER: usize = 1;
 const TRAY_UID: u32 = 0xD41F;
 
 /// 0 = disconnected, 1 = connected (cursor local), 2 = cursor is on this PC.
 static STATE: AtomicU8 = AtomicU8::new(0);
 static HWND_VAL: AtomicIsize = AtomicIsize::new(0);
 static HOST_NAME: OnceLock<String> = OnceLock::new();
+static HOVER_PENDING: AtomicBool = AtomicBool::new(false);
+static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -184,18 +191,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_TRAY => {
             let ev = (lparam.0 & 0xFFFF) as u32;
-            if ev == WM_RBUTTONUP {
+            if ev == WM_RBUTTONUP || ev == WM_LBUTTONUP {
+                let _ = KillTimer(Some(hwnd), HOVER_TIMER);
+                HOVER_PENDING.store(false, Ordering::Relaxed);
                 show_menu(hwnd);
+            } else if ev == WM_MOUSEMOVE
+                && !MENU_OPEN.load(Ordering::Relaxed)
+                && !HOVER_PENDING.swap(true, Ordering::Relaxed)
+                && SetTimer(Some(hwnd), HOVER_TIMER, 450, None) == 0
+            {
+                HOVER_PENDING.store(false, Ordering::Relaxed);
             }
             LRESULT(0)
         }
-        WM_COMMAND => {
-            match (wparam.0 & 0xFFFF) as usize {
-                ID_OPEN => open_editor_window(),
-                ID_QUIT => {
-                    std::process::exit(0);
+        WM_TIMER if wparam.0 == HOVER_TIMER => {
+            let _ = KillTimer(Some(hwnd), HOVER_TIMER);
+            HOVER_PENDING.store(false, Ordering::Relaxed);
+            let icon = NOTIFYICONIDENTIFIER {
+                cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+                hWnd: hwnd,
+                uID: TRAY_UID,
+                ..Default::default()
+            };
+            if let Ok(rect) = Shell_NotifyIconGetRect(&icon) {
+                let mut pt = POINT::default();
+                if GetCursorPos(&mut pt).is_ok() && pt.x >= rect.left && pt.x < rect.right
+                    && pt.y >= rect.top && pt.y < rect.bottom
+                {
+                    show_menu(hwnd);
                 }
-                _ => {}
             }
             LRESULT(0)
         }
@@ -215,10 +239,21 @@ fn open_editor_window() {
 }
 
 unsafe fn show_menu(hwnd: HWND) {
+    if MENU_OPEN.swap(true, Ordering::Relaxed) { return; }
     let menu = match CreatePopupMenu() {
         Ok(m) => m,
-        Err(_) => return,
+        Err(_) => {
+            MENU_OPEN.store(false, Ordering::Relaxed);
+            return;
+        }
     };
+    let presets = crate::ui::preset_menu_items();
+    for (i, preset) in presets.iter().enumerate() {
+        let label = to_wide(&preset.name.replace('&', "&&"));
+        let flags = if preset.active { MF_STRING | MF_CHECKED } else { MF_STRING };
+        let _ = AppendMenuW(menu, flags, ID_PRESET + i, PCWSTR(label.as_ptr()));
+    }
+    if !presets.is_empty() { let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()); }
     let open = to_wide("Open layout editor");
     let quit = to_wide("Quit kayiver");
     let _ = AppendMenuW(menu, MF_STRING, ID_OPEN, PCWSTR(open.as_ptr()));
@@ -227,8 +262,20 @@ unsafe fn show_menu(hwnd: HWND) {
     let _ = GetCursorPos(&mut pt);
     // Required so the menu dismisses correctly.
     let _ = SetForegroundWindow(hwnd);
-    let _ = TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN, pt.x, pt.y, Some(0), hwnd, None);
+    let choice = TrackPopupMenu(menu, TPM_RIGHTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+        pt.x, pt.y, Some(0), hwnd, None).0 as usize;
     let _ = DestroyMenu(menu);
+    MENU_OPEN.store(false, Ordering::Relaxed);
+    match choice {
+        ID_OPEN => open_editor_window(),
+        ID_QUIT => std::process::exit(0),
+        id if id >= ID_PRESET => {
+            if let Some(preset) = presets.into_iter().nth(id - ID_PRESET) {
+                crate::ui::apply_preset_from_menu(preset.name);
+            }
+        }
+        _ => {}
+    }
 }
 
 // Unused params kept for signature clarity.

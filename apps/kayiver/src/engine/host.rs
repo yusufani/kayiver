@@ -78,7 +78,7 @@ type SharedCfg = Arc<RwLock<SharedMonitor>>;
 type PeerScreens = Arc<RwLock<HashMap<String, Vec<kayiver_core::proto::Rect>>>>;
 
 enum SessionEvent {
-    Connected { name: String, connection:u64 },
+    Connected { name: String, connection:u64, version: u16 },
     Disconnected { name: String },
     /// The peer's cursor moved onto the shared panel (showing this host), at
     /// relative position (fx, fy) — take control back onto our copy of it.
@@ -301,6 +301,9 @@ async fn host_main(cfg: Config, ctl: Arc<CaptureCtl>, mut cap_rx: UnboundedRecei
         shared_owner,
         ctl,
         sessions,
+        preset_peers: HashSet::new(),
+        pending_presets: HashMap::new(),
+        next_preset_id: 0,
         focus: None,
         driven: None,
         motion_receivers: HashMap::new(),
@@ -351,6 +354,9 @@ async fn host_main(cfg: Config, ctl: Arc<CaptureCtl>, mut cap_rx: UnboundedRecei
             },
             cmd = cmd_rx.recv() => match cmd {
                 Some(crate::ui::UiCmd::SetSharedOwner(owner)) => router.request_shared_owner(&owner),
+                Some(crate::ui::UiCmd::SharedPreset { request, reply }) => {
+                    router.request_shared_preset(request, reply);
+                }
                 Some(crate::ui::UiCmd::TabletControl(on)) => router.set_tablet_control(on),
                 Some(crate::ui::UiCmd::Arrange { machine, monitors }) => router.arrange(&machine, monitors),
                 Some(crate::ui::UiCmd::UseAddr { peer, addr }) => {
@@ -454,6 +460,9 @@ struct Router {
     shared_owner: String,
     ctl: Arc<CaptureCtl>,
     sessions: Sessions,
+    preset_peers: HashSet<String>,
+    pending_presets: HashMap<u64, tokio::sync::oneshot::Sender<Result<()>>>,
+    next_preset_id: u64,
     /// Set while WE are driving that peer. Mutually exclusive with `driven`:
     /// this desk cannot both send input and receive it.
     focus: Option<String>,
@@ -645,11 +654,22 @@ impl Router {
             platform::rebase_native_capture();
             self.ctl.navigation.lock().unwrap().drive(None);
             self.ctl.driven.store(false,Ordering::SeqCst);
+            self.ctl.local_mouse_priority.clear();
         }
         self.refresh_portals();
         platform::indicator::set_state(true, false);
         crate::ui::set_focus(None);
         debug!("no longer driven; input released");
+    }
+
+    fn pause_remote_input(&mut self) -> bool {
+        let priority = &self.ctl.local_mouse_priority;
+        if priority.take_release() {
+            if let Some(injector) = self.injector.as_mut() {
+                injector.release_all();
+            }
+        }
+        priority.active()
     }
 
     /// If our cursor is resting on `b` — our copy of the shared panel, which
@@ -697,8 +717,8 @@ impl Router {
         let panels = self.configured_panels();
         let mut rects = Vec::new();
         let mut routes = Vec::new();
-        if self.shared_owner != self.cfg.name {
-            for panel in panels {
+        for panel in panels {
+            if panel.last_owner.as_deref().unwrap_or(&self.shared_owner) != self.cfg.name {
                 let Some((_, local)) = platform::resolve_shared_local(&panel) else { continue };
                 if !rects.contains(&local) { rects.push(local); }
                 if let Some(peer) = shared_peer_name(&self.cfg, &panel) {
@@ -717,11 +737,9 @@ impl Router {
     }
 
     fn send_shared_blocks(&self, peer: &str) {
-        let rects = if self.shared_owner == self.cfg.name {
-            self.configured_panels().iter().filter_map(|p| self.peer_panel_rect(peer, p)).collect()
-        } else {
-            Vec::new()
-        };
+        let rects = self.configured_panels().iter()
+            .filter(|p| p.last_owner.as_deref().unwrap_or(&self.shared_owner) == self.cfg.name)
+            .filter_map(|p| self.peer_panel_rect(peer, p)).collect();
         self.send_to(peer, Msg::SharedBlocks { rects });
     }
 
@@ -738,15 +756,90 @@ impl Router {
 
     /// Remember which machine the panel shows across restarts. Only a real
     /// change touches the disk (the editor also writes the config).
-    fn persist_shared_owner(&self, owner: &str) {
+    fn persist_shared_owner(&mut self, owner: &str) {
         if let Ok(mut c) = Config::load_or_init() {
-            if c.shared_monitor.last_owner.as_deref() != Some(owner) {
-                c.shared_monitor.last_owner = Some(owner.to_string());
-                if let Err(e) = c.save() {
-                    warn!("could not persist shared owner: {e:#}");
-                }
+            let mut changed = false;
+            for panel in std::iter::once(&mut c.shared_monitor).chain(&mut c.shared_monitor_pairs) {
+                changed |= panel.last_owner.as_deref() != Some(owner);
+                panel.last_owner = Some(owner.to_string());
+            }
+            self.shared.write().unwrap().last_owner = Some(owner.to_string());
+            if changed {
+                if let Err(e) = c.save() { warn!("could not persist shared owner: {e:#}"); }
             }
         }
+    }
+
+    fn request_shared_preset(&mut self, request: crate::ui::PresetRequest, reply: tokio::sync::oneshot::Sender<Result<()>>) {
+        if self.arbiter {
+            let _ = reply.send(self.update_shared_preset(request));
+            return;
+        }
+        self.pending_presets.retain(|_, reply| !reply.is_closed());
+        self.next_preset_id = self.next_preset_id.wrapping_add(1);
+        let id = self.next_preset_id;
+        let send = (|| -> Result<()> {
+            anyhow::ensure!(self.pending_presets.len() < 24, "too many pending preset requests");
+            let peer = self.cfg.peers.first().context("no host configured")?;
+            anyhow::ensure!(self.preset_peers.contains(&peer.name), "host is offline or does not support presets");
+            let sessions = self.sessions.lock().unwrap();
+            let (_, tx) = sessions.get(&peer.name).context("host is offline")?;
+            tx.send(Msg::SharedPreset { id, request: serde_json::to_string(&request)? })
+                .map_err(|_| anyhow::anyhow!("host is offline"))
+        })();
+        match send {
+            Ok(()) => { self.pending_presets.insert(id, reply); }
+            Err(error) => { let _ = reply.send(Err(error)); }
+        }
+    }
+
+    fn update_shared_preset(&mut self, request: crate::ui::PresetRequest) -> Result<()> {
+        use crate::ui::PresetRequest;
+        let mut cfg = Config::load_or_init()?;
+        let peer = shared_peer_name(&cfg, &cfg.shared_monitor).context("no shared peer")?;
+        let apply = match request {
+            PresetRequest::Save(preset) => {
+                crate::ui::validate_preset(&preset, &cfg, &peer)?;
+                if let Some(existing) = cfg.shared_presets.iter_mut().find(|p| p.name == preset.name) {
+                    *existing = preset;
+                } else {
+                    anyhow::ensure!(cfg.shared_presets.len() < 24, "too many presets");
+                    cfg.shared_presets.push(preset);
+                }
+                None
+            }
+            PresetRequest::Delete { name } => {
+                cfg.shared_presets.retain(|preset| preset.name != name);
+                None
+            }
+            PresetRequest::Apply { name } => {
+                let preset = cfg.shared_presets.iter().find(|p| p.name == name).context("preset not found")?;
+                crate::ui::validate_preset(preset, &cfg, &peer)?;
+                anyhow::ensure!(self.session_exists(&peer), "shared peer is offline");
+                anyhow::ensure!(self.preset_peers.contains(&peer), "update Kayıver on the shared computer before applying a preset");
+                anyhow::ensure!(cfg.shared_panels().all(|panel|
+                    platform::resolve_shared_local(panel).is_some() && self.peer_panel_rect(&peer, panel).is_some()
+                ), "a shared screen is unavailable");
+                Some(preset.owners.clone())
+            }
+        };
+        if let Some(owners) = apply.as_ref() {
+            for panel in std::iter::once(&mut cfg.shared_monitor).chain(&mut cfg.shared_monitor_pairs) {
+                panel.last_owner = owners.get(&panel.preset_key(&peer)).cloned();
+            }
+        }
+        cfg.save()?;
+        if apply.is_some() {
+            *self.shared.write().unwrap() = cfg.shared_monitor;
+            self.shared_owner = self.shared.read().unwrap().last_owner.clone().unwrap_or_else(|| cfg.name.clone());
+            crate::ui::set_shared_owner(Some(self.shared_owner.clone()));
+            self.refresh_local_blocks();
+            self.refresh_navigation();
+            self.send_shared_blocks(&peer);
+        }
+        crate::ui::set_shared_error(None);
+        self.broadcast_state();
+        Ok(())
     }
 
     /// Carry the unconsumed movement over the seam, including packets sent
@@ -793,6 +886,9 @@ impl Router {
                 peer_id: self.monitor_identities.get(peer)
                     .and_then(|monitors| crate::ui::monitor_id_for(monitors, peer_rect)),
                 peer: Some(peer.to_string()),
+                last_owner: Some(panel["owner"].as_str()
+                    .filter(|selected| *selected == self.cfg.name || *selected == peer)
+                    .unwrap_or(owner).to_string()),
                 ..Default::default()
             })
         });
@@ -861,6 +957,7 @@ impl Router {
                 let session = receiver.last.map_or(stamp.session,|last|last.session);
                 if !receiver.accept(stamp,session,stamp.revision) { return; }
                 if self.focus.is_some() || self.driven.as_ref().is_some_and(|d|d.peer != name) {self.send_to(&name,Msg::NavigationRejected {stamp,reason:"another controller is active".into()});return;}
+                if self.pause_remote_input() { return; }
                 if !self.driven.as_ref().is_some_and(|d|d.peer == name) {
                     if !self.enter_driven(&name,(x,y)) {self.send_to(&name,Msg::NavigationRejected {stamp,reason:"input control could not be acquired".into()});return;}
                     if let Some(i)=self.injector.as_mut() {
@@ -884,7 +981,8 @@ impl Router {
                 let revision=self.ctl.navigation.lock().unwrap().topology.revision;
                 let receiver=self.motion_receivers.entry(name.clone()).or_default();
                 let session=receiver.last.map_or(stamp.session,|last|last.session);
-                if receiver.accept(stamp,session,revision) && self.driven.as_ref().is_some_and(|d|d.peer==name) {
+                if receiver.accept(stamp,session,revision) && self.driven.as_ref().is_some_and(|d|d.peer==name)
+                    && !self.pause_remote_input() {
                     if let Some(i)=self.injector.as_mut() {match event {
                         InputEvent::Key {key,pressed}=>i.key(key,pressed),
                         InputEvent::MouseButton {button,pressed}=>i.button(button,pressed),
@@ -893,7 +991,7 @@ impl Router {
                 }
             }
             Msg::Input(ev) => {
-                if !self.driven.as_ref().is_some_and(|d|d.peer==name) {return;}
+                if !self.driven.as_ref().is_some_and(|d|d.peer==name) || self.pause_remote_input() {return;}
                 if let Some(i)=self.injector.as_mut() {match ev {
                     InputEvent::MouseMove {..}=>{},
                     InputEvent::MouseButton {button,pressed}=>i.button(button,pressed),
@@ -902,6 +1000,22 @@ impl Router {
                 }}
             }
             Msg::SharedBlock { .. } => {}
+            Msg::SharedPreset { id, request } => {
+                if self.arbiter && self.preset_peers.contains(&name)
+                    && shared_peer_name(&self.cfg, &self.shared.read().unwrap()).as_deref() == Some(&name)
+                {
+                    let result = serde_json::from_str(&request).map_err(anyhow::Error::from)
+                        .and_then(|request| self.update_shared_preset(request));
+                    self.send_to(&name, Msg::SharedPresetResult { id, error: result.err().map(|e| e.to_string()) });
+                }
+            }
+            Msg::SharedPresetResult { id, error } => {
+                if !self.arbiter && self.host_is(&name) {
+                    if let Some(reply) = self.pending_presets.remove(&id) {
+                        let _ = reply.send(error.map_or(Ok(()), |error| Err(anyhow::anyhow!(error))));
+                    }
+                }
+            }
             Msg::SharedBlocks { rects } => {
                 if !self.arbiter && self.host_is(&name) {
                     let mut verified = self.configured_panels().iter()
@@ -1057,6 +1171,7 @@ impl Router {
     fn on_captured(&mut self, ev: Captured, _cap_rx: &mut UnboundedReceiver<Captured>) {
         match ev {
             Captured::Motion(frame) => self.on_motion_frame(frame),
+            Captured::LocalMousePriority => { self.pause_remote_input(); }
             Captured::OrderedInput {stamp,target,event}=> {
                 if self.tablet_active {self.on_captured(Captured::Input(event),_cap_rx);return;}
                 match event {
@@ -1213,8 +1328,10 @@ impl Router {
 
     fn on_session_event(&mut self, ev: SessionEvent) {
         match ev {
-            SessionEvent::Connected { name,connection } => {
+            SessionEvent::Connected { name,connection,version } => {
                 if !self.sessions.lock().unwrap().get(&name).is_some_and(|(id,_)|*id==connection) {return;}
+                if version >= PROTOCOL_VERSION { self.preset_peers.insert(name.clone()); }
+                else { self.preset_peers.remove(&name); }
                 // Both accepted and dialed sessions recover the link. Clear
                 // the error here, after any queued disconnect was handled.
                 crate::ui::set_link_error(None);
@@ -1230,8 +1347,11 @@ impl Router {
                 // other side waits to be told (SharedBlock + StateSync) rather
                 // than pushing a stale, restart-restored guess of its own.
                 if self.arbiter && self.shared.read().unwrap().configured() {
-                    let owner = self.shared_owner.clone();
-                    self.set_shared_owner(&owner);
+                    self.refresh_local_blocks();
+                    self.refresh_navigation();
+                    if shared_peer_name(&self.cfg, &self.shared.read().unwrap()).as_deref() == Some(&name) {
+                        self.send_shared_blocks(&name);
+                    }
                 }
                 self.broadcast_state();
             }
@@ -1239,6 +1359,8 @@ impl Router {
                 // A replacement may have connected while this event waited
                 // in the router queue. Do not tear its control state down.
                 if self.session_exists(&name) { return; }
+                self.preset_peers.remove(&name);
+                if !self.arbiter && self.host_is(&name) { self.pending_presets.clear(); }
                 if let Some(share) = crate::ui::get_quick_share() {
                     if share.peer == name && share.status == "pending" {
                         crate::ui::complete_quick_share_file(&name, share.id, false,
@@ -1395,9 +1517,11 @@ impl Router {
                 if let Err(e) = c.save() { warn!("could not persist shared rects: {e:#}"); }
             }
         }
-        let owner = self.shared_owner.clone();
-        if self.arbiter { self.set_shared_owner(&owner); }
-        else { self.refresh_local_blocks(); }
+        self.refresh_local_blocks();
+        if self.arbiter {
+            self.refresh_navigation();
+            if let Some(peer) = shared_peer_name(&self.cfg, &sm) { self.send_shared_blocks(&peer); }
+        }
     }
 
     /// Send key/button releases to the currently focused peer so nothing
@@ -1446,7 +1570,7 @@ impl Router {
         let configured = self.shared.read().unwrap().clone();
         let panels = self.configured_panels();
         let peer = shared_peer_name(&self.cfg, &configured);
-        if self.shared_owner != self.cfg.name && peer.as_ref().is_some_and(|p| !self.session_exists(p)) {
+        if peer.as_ref().is_some_and(|p| !self.session_exists(p)) {
             let blocked = self.ctl.blocked.read().unwrap();
             let visible: Vec<_> = local.iter().filter(|(_, r)| !blocked.contains(r)).cloned().collect();
             // An offline peer cannot receive a handoff. Keep recovery possible
@@ -1470,7 +1594,7 @@ impl Router {
             Some(SharedPanel {
                 a: format!("{}:{}", self.cfg.name, l.0),
                 b: format!("{}:{}", peer, r.0),
-                owner: self.shared_owner.clone(),
+                owner: panel.last_owner.clone().unwrap_or_else(|| self.shared_owner.clone()),
             })
         }).collect();
         let links:Vec<_>=self.layout.read().unwrap().links.iter().map(|l|(l.from.clone(),l.edge,l.to.clone())).collect();
@@ -1832,7 +1956,7 @@ async fn dial_once(peer: &Peer, cfg: Arc<Config>, layout: SharedLayout, sessions
     remember_good_addr(&peer.name, addr);
     bootstrap_links(&cfg.name, &peer.name, &portal_edges, &layout);
 
-    run_session(peer.name.clone(), reader, writer, link_local, link_remote, cfg, sessions, peer_screens, clip, evt_tx, ctl).await
+    run_session(peer.name.clone(), PROTOCOL_VERSION, reader, writer, link_local, link_remote, cfg, sessions, peer_screens, clip, evt_tx, ctl).await
 }
 
 /// Listener side of a session: identify the caller, complete the handshake,
@@ -1874,10 +1998,11 @@ async fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, layout: SharedLayo
     let (mut reader, mut writer) = secure::handshake_responder(stream, &psk).await?;
 
     let hello = tokio::time::timeout(Duration::from_secs(5), reader.recv()).await??;
-    let (client_screen, os, monitors) = match hello {
+    let (version, client_screen, os, monitors) = match hello {
         Msg::Hello { version, screen, os, monitors, .. } => {
-            anyhow::ensure!(version == PROTOCOL_VERSION, "protocol version mismatch: {version} != {PROTOCOL_VERSION}");
-            (screen, os, monitors)
+            // v19 desks can still use the existing keyboard/mouse and group controls.
+            anyhow::ensure!(matches!(version, 19 | PROTOCOL_VERSION), "unsupported protocol version: {version}");
+            (version, screen, os, monitors)
         }
         other => anyhow::bail!("expected Hello, got {other:?}"),
     };
@@ -1890,13 +2015,13 @@ async fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, layout: SharedLayo
     let portal_edges = { layout.read().unwrap().portals(&name) };
     writer
         .send(&Msg::Welcome {
-            version: PROTOCOL_VERSION,
+            version,
             name: cfg.name.clone(),
             portal_edges,
         })
         .await?;
 
-    run_session(name, reader, writer, link_local, link_remote, cfg, sessions, peer_screens, clip, evt_tx, ctl).await
+    run_session(name, version, reader, writer, link_local, link_remote, cfg, sessions, peer_screens, clip, evt_tx, ctl).await
 }
 
 /// Everything above the handshake is symmetric, so both the machine that
@@ -1907,6 +2032,7 @@ async fn handle_conn(mut stream: TcpStream, cfg: Arc<Config>, layout: SharedLayo
 #[allow(clippy::too_many_arguments)]
 async fn run_session(
     name: String,
+    version: u16,
     mut reader: secure::SecureReader,
     writer: secure::SecureWriter,
     link_local: Option<std::net::SocketAddr>,
@@ -1922,7 +2048,7 @@ async fn run_session(
     let (out_tx, mut out_rx) = super::outbound::channel();
     let session_id = SESSION_SEQ.fetch_add(1, Ordering::Relaxed);
     sessions.lock().unwrap().insert(name.clone(), (session_id, out_tx.clone()));
-    let _ = evt_tx.send(SessionEvent::Connected { name: name.clone(), connection:session_id });
+    let _ = evt_tx.send(SessionEvent::Connected { name: name.clone(), connection:session_id, version });
     crate::ui::set_connected(&name, true);
     crate::ui::set_link(&name, link_local, link_remote);
     let _ = out_tx.send(Msg::Builtin { flags: platform::builtin_flags() });

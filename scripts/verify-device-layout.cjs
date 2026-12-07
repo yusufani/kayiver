@@ -48,3 +48,24 @@ assert.equal(occluded(monitor,[monitor,below]),true,'monitor stand must not cove
 tall.el.style.display='none';
 assert.equal(occluded(laptop,[laptop,tall]),false,'hidden shared aliases must not remove hardware');
 console.log('Decorative hardware cannot cover neighboring screens.');
+
+const clusters = source('separateMachineClusters', 'function makeTile');
+const sharedHost = {...tile(0, 100, 150, 100), machine:'mac'};
+const windowsMain = {...tile(0, 0, 150, 100), machine:'windows'};
+const alias = {...tile(0, 100, 150, 100), machine:'windows'};
+alias.el.style.display = 'none';
+const thirdTop = {...tile(100, 20), machine:'third'};
+const thirdBottom = {...tile(90, 120, 120), machine:'third'};
+const place = new Function('mons', 'sharedPairs',
+  source('bbox', '// ---------------------------------------------------------------- build') +
+  source('vOver', '// Snap only nearby edges') + clusters + ';return separateMachineClusters;');
+const normalize = place([sharedHost, windowsMain, alias, thirdTop, thirdBottom], () => [{a:sharedHost,b:alias}]);
+normalize([{from:'mac', edge:'right', to:'third'}, {from:'windows', edge:'right', to:'third'}], 'mac');
+assert.equal(windowsMain.x, 0, 'the Windows screen stays aligned to the shared panel');
+assert.equal(sharedHost.y, 100, 'the original shared seam stays intact');
+assert.equal(thirdBottom.x, 150, 'an overlapping third machine is placed to the right');
+assert.equal(thirdTop.x - thirdBottom.x, 10, 'the third machine keeps its native monitor offsets');
+assert.equal(thirdTop.y, 20, 'a horizontal collision correction preserves vertical alignment');
+normalize([{from:'mac', edge:'right', to:'third'}], 'mac');
+assert.equal(thirdBottom.x, 150, 'touching edges are not treated as overlaps');
+console.log('Shared panels preserve their geometry and separate overlapping machine groups.');

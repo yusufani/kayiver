@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::layout::Edge;
 
 /// Bumped on incompatible changes. Peers with different versions refuse to talk.
-pub const PROTOCOL_VERSION: u16 = 19;
+pub const PROTOCOL_VERSION: u16 = 20;
 
 /// A rectangle in a machine's own desktop coordinate space (bounding box of
 /// all its monitors). Origin is top-left on every platform: platform backends
@@ -175,6 +175,8 @@ pub enum Msg {
     /// The arbiter sends the entire passive set in one update.
     SharedBlocks { rects: Vec<Rect> },
     MonitorDetails { displays: Vec<MonitorDetails> },
+    SharedPreset { id: u64, request: String },
+    SharedPresetResult { id: u64, error: Option<String> },
 }
 
 /// OS-reported information for a monitor in its desktop coordinate space.

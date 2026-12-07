@@ -166,6 +166,9 @@
     pointer-events: auto; cursor: pointer; opacity: .45; transition: opacity .15s, box-shadow .15s;
   }
   .splitseg:last-child { border-right: 0; }
+  .splitwrap.portrait { flex-direction: column; }
+  .splitwrap.portrait .splitseg { border-right: 0; }
+  .splitwrap.portrait .splitseg:not(:last-child) { border-bottom: 1.5px dashed rgba(255,255,255,.22); }
   .splitseg:hover { opacity: .8; }
   .splitseg.active { opacity: 1; box-shadow: inset 0 0 0 2px var(--sc); }
   .splitseg .segltr {
@@ -218,6 +221,7 @@
   .dock-btn { display: flex; align-items: center; gap: 7px; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; padding: 6px 11px; font: inherit; font-size: 11.5px; color: var(--muted); cursor: pointer; white-space: nowrap; }
   .dock-btn:hover { border-color: var(--line2); }
   .dock-btn.active { background: var(--accent-grad); color: #06121f; border: 0; font-weight: 600; }
+  #presetOpen[hidden] { display:none; }
   .card {
     background: linear-gradient(180deg, var(--panel), var(--panel2));
     border: 1px solid var(--line); border-radius: 14px; padding: 12px 16px;
@@ -415,6 +419,12 @@
   #renameDialog .actions, #replaceSharedDialog .actions { display:flex; justify-content:space-between; gap:8px; }
   #replaceSharedDialog p { margin:0 0 16px; overflow-wrap:anywhere; }
   @media(prefers-reduced-motion:reduce) { *,*::before,*::after { animation:none!important; transition:none!important; } }
+  #presetDialog { width:min(430px, calc(100% - 24px)); color:var(--text); background:var(--panel); border:1px solid var(--line2); border-radius:12px; padding:20px; }
+  #presetDialog::backdrop { background:rgba(0,0,0,.55); }
+  #presetDialog h2 { margin:0 0 12px; font-size:17px; }
+  #presetDialog label { display:grid; gap:5px; margin:9px 0; }
+  #presetDialog button, #presetDialog select, #presetDialog input { padding:6px 8px; font:inherit; font-size:12px; color:var(--text); background:var(--bg2); border:1px solid var(--line2); border-radius:6px; }
+  #presetDialog .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
 </style>
 </head>
 <body>
@@ -494,6 +504,21 @@
     </div>
   </form>
 </dialog>
+<dialog id="presetDialog">
+  <form id="presetForm">
+    <h2 id="presetTitle"></h2>
+    <label><span id="presetListLabel"></span><select id="presetList"></select></label>
+    <label><span id="presetNameLabel"></span><input id="presetName" maxlength="48" autocomplete="off" required></label>
+    <div id="presetPanels"></div>
+    <div id="presetMessage" role="status"></div>
+    <div class="actions">
+      <button id="presetApply" type="button"></button>
+      <button id="presetSave" type="submit"></button>
+      <button id="presetDelete" type="button"></button>
+      <button id="presetClose" type="button"></button>
+    </div>
+  </form>
+</dialog>
 <div class="workspace"><div id="canvas"><button id="sharedBtn"></button><div id="zoomBox"><button id="zoomOut" title="Zoom out">−</button><span id="zoomLbl">100%</span><button id="zoomIn" title="Zoom in">+</button><button id="zoomReset" title="Reset">⟲</button></div></div>
 <aside id="deviceInspector" aria-label="Seçili ekran"><div class="inspector-kicker" id="inspectorTitle">Ekran</div><h2 id="inspectorLetter">—</h2><div id="inspectorMachine">—</div><dl><dt id="resolutionTitle">Çözünürlük</dt><dd id="inspectorResolution">—</dd><dt id="typeTitle">Cihaz türü</dt><dd id="inspectorType">—</dd><dt id="positionTitle">Konum</dt><dd id="inspectorPosition">—</dd><dt id="sharingTitle">Paylaşım</dt><dd id="inspectorSharing">—</dd></dl><div id="monitorDetails"></div><button id="inspectorKind" type="button">Laptop / Monitör</button><p class="inspector-note" id="inspectorHint">Ekranları sürükleyerek yerleştir. Yalnızca birleşen ekran kenarları geçiş oluşturur.</p></aside></div>
 
@@ -505,6 +530,7 @@
   <label class="snap-option"><input id="snapEnabled" type="checkbox" checked><span id="snapLabel">Hizalama yardımı</span></label>
   <span class="dock-sep"></span>
   <div id="ownerDock" style="display:flex;align-items:center;gap:8px;min-width:0"></div>
+  <button class="dock-btn" id="presetOpen" hidden>Hazır ayarlar</button>
   <div style="flex:1"></div>
   <button class="dock-btn" id="liveBtn"><span class="dot" id="liveDot"></span><span id="liveLbl">live cursor</span></button>
   <button class="dock-btn" id="addDevBtn">+ <span id="addDevLbl">device</span></button>
@@ -620,6 +646,7 @@ const I18N = {
     dragHint: "her monitörü ayrı ayrı sürükle; kenarlar değince geçiş olur",
     noTouch: "hiçbir monitör değmiyor — bir makinenin monitörünü diğerine değdir",
     saved: "kaydedildi ✓ — ~2 sn içinde uygulanır", saveFail: "kaydedilemedi: ",
+    screensOverlap: "Kaydetmek için üst üste gelen ekranları ayır.",
     reach: "kayıver'a ulaşılamıyor: ",
     makeShared: "ortak panel yap", removeShared: "ortak panel ✓ (kaldır)",
     sharedBadge: "ortak", activate: "aktif et", panelOwners: "ortak panel:", liveOn: "canlı imleç", liveOff: "imleç kapalı",
@@ -670,6 +697,7 @@ const I18N = {
     dragHint: "drag each monitor; touching edges become crossings",
     noTouch: "nothing touches — drag one machine's monitor to another's",
     saved: "saved ✓ — applies within ~2 s", saveFail: "save failed: ",
+    screensOverlap: "Separate overlapping screens before saving.",
     reach: "can't reach kayiver: ",
     makeShared: "make shared panel", removeShared: "shared panel ✓ (remove)",
     sharedBadge: "shared", activate: "activate", panelOwners: "shared panel:", liveOn: "live cursor", liveOff: "cursor off",
@@ -753,7 +781,8 @@ let candidate = null;
 let selectedScreen = null;
 let draftPositions = null;
 let draftGeometry = '';
-const geometrySignature = s => JSON.stringify([s.machines.map(m => [m.name,m.monitors]),s.shared_monitors ?? s.shared_monitor]);
+const geometrySignature = s => JSON.stringify([s.machines.map(m => [m.name,m.monitors]),
+  (s.shared_monitors ?? (s.shared_monitor ? [s.shared_monitor] : [])).map(p => [p.local_monitor, p.peer, p.peer_monitor])]);
 const screenKey = t => t.machine + ':' + t.idx;
 const lookSelect = document.getElementById('lookSelect');
 try { lookSelect.value = localStorage.getItem('kayiver-look') === 'gallery' ? 'gallery' : 'precision'; } catch (_) {}
@@ -849,7 +878,7 @@ canvas.addEventListener('pointerdown', e => {
   const end=()=>{canvas.removeEventListener('pointermove',move);canvas.removeEventListener('pointerup',end);canvas.removeEventListener('pointercancel',end);refreshSnap();};
   canvas.addEventListener('pointermove',move);canvas.addEventListener('pointerup',end);canvas.addEventListener('pointercancel',end);
 });
-function stateSignature(s) { return JSON.stringify([s.machines.map(m => [m.name, m.me, m.monitors, m.builtin, m.monitor_details]), s.shared_monitors ?? s.shared_monitor,s.shared_group_peer,s.shared_group_size,s.links]); }
+function stateSignature(s) { return JSON.stringify([s.shared_presets, s.machines.map(m => [m.name, m.me, m.monitors, m.builtin, m.monitor_details]), s.shared_monitors ?? s.shared_monitor,s.shared_group_peer,s.shared_group_size,s.links]); }
 
 let lastBuiltState = null; // kept so a window resize can re-fit the whole map
 function buildFromState(s) {
@@ -859,6 +888,9 @@ function buildFromState(s) {
   document.querySelectorAll('.mon').forEach(e => e.remove());
   sharedBtn.style.display = 'none'; candidate = null;
   sharedCfg = s.shared_monitors ?? (s.shared_monitor ? [s.shared_monitor] : []);
+  const presetOpen = document.getElementById('presetOpen');
+  presetOpen.hidden = !sharedCfg.some(panel => panel.key);
+  presetOpen.textContent = lang === 'en' ? 'Presets' : 'Hazır ayarlar';
   sharedGroupPeer = s.shared_group_peer ?? sharedCfg[0]?.peer ?? null;
   sharedGroupSize = s.shared_group_size ?? sharedCfg.length;
 
@@ -914,6 +946,7 @@ function buildFromState(s) {
   }
   applySaved();
   mergeShared();
+  separateMachineClusters(s.links, s.label_anchor);
   applyDraftPositions();
   fitArrangement();
   mons.forEach(pos);
@@ -972,6 +1005,52 @@ function placeMachines(smachines, links, scale) {
   let i = 0;
   for (const m of smachines) if (!placed.has(m.name)) { posn[m.name] = { x: 40 + i * (size[m.name].w + 40), y: ch - size[m.name].h - 30 }; i++; }
   return posn;
+}
+
+// Shared aliases change the footprint used by placeMachines. Keep that group
+// together and resolve collisions with the remaining machine groups.
+function separateMachineClusters(links, labelAnchor) {
+  const visible = mons.filter(tile => tile.el.style.display !== 'none');
+  const shared = new Set(sharedPairs().flatMap(({a, b}) => [a.machine, b.machine]));
+  const groups = shared.size ? [shared] : [];
+  const names = [...new Set(visible.map(tile => tile.machine))];
+  if (names.includes(labelAnchor) && !shared.has(labelAnchor)) {
+    groups.push(new Set([labelAnchor]));
+  }
+  for (const name of names) {
+    if (name !== labelAnchor && !shared.has(name)) groups.push(new Set([name]));
+  }
+
+  const placed = [];
+  const placedMachines = new Set();
+  const opposite = {left: 'right', right: 'left', top: 'bottom', bottom: 'top'};
+  for (const group of groups) {
+    const tiles = visible.filter(tile => group.has(tile.machine));
+    if (tiles.some(tile => placed.some(other => screensOverlap(tile, other)))) {
+      const current = bbox(tiles);
+      const occupied = bbox(placed);
+      const offsets = {
+        left: [occupied.x - current.x - current.w, 0],
+        right: [occupied.x + occupied.w - current.x, 0],
+        top: [0, occupied.y - current.y - current.h],
+        bottom: [0, occupied.y + occupied.h - current.y],
+      };
+      const preferred = links.flatMap(({from, to, edge}) => {
+        if (placedMachines.has(from) && group.has(to)) return [edge];
+        if (placedMachines.has(to) && group.has(from)) return [opposite[edge]];
+        return [];
+      });
+      const shift = Object.entries(offsets).sort(([sideA, a], [sideB, b]) =>
+        Number(preferred.includes(sideB)) - Number(preferred.includes(sideA)) ||
+        Math.hypot(...a) - Math.hypot(...b))[0][1];
+      for (const tile of tiles) {
+        tile.x += shift[0];
+        tile.y += shift[1];
+      }
+    }
+    placed.push(...tiles);
+    for (const name of group) placedMachines.add(name);
+  }
 }
 
 function makeTile(t) {
@@ -1056,7 +1135,13 @@ function makeTile(t) {
       // in the dock. Done here — not via a child 'click' listener — because the
       // tile's pointer capture swallows synthetic clicks on the segments.
       if (isPanel && !moved) { dockPanelOpen = !dockPanelOpen; renderDock(); }
-      if (moved && !panOnly && !candidate && document.getElementById('snapEnabled').checked && !ev.altKey) resolveTile(t);
+      if (moved && !panOnly && !candidate) {
+        if (document.getElementById('snapEnabled').checked && !ev.altKey) resolveTile(t);
+        if (mons.some(o => o !== t && o.el.style.display !== 'none' && screensOverlap(t, o))) {
+          t.x = a0.x;
+          t.y = a0.y;
+        }
+      }
       if (panOnly && moved) { pan.x += t.x - a0.x; pan.y += t.y - a0.y; }
       pos(t);
       savePositions();
@@ -1081,7 +1166,7 @@ function sharedPairs() {
   return sharedCfg.flatMap(config => {
     const a = tileOf(me.name, config.local_monitor);
     const b = tileOf(config.peer, config.peer_monitor);
-    return a && b ? [{a, b}] : [];
+    return a && b ? [{a, b, config}] : [];
   });
 }
 
@@ -1126,14 +1211,14 @@ function mergeShared() {
     o.el.style.width = o.w + 'px'; o.el.style.height = o.h + 'px';
     pos(o);
   }
-  for (const {a, b} of pairs) {
+  for (const {a, b, config} of pairs) {
     b.x = a.x; b.y = a.y; b.w = a.w; b.h = a.h;
     b.el.style.display = 'none';
-    renderSplit(a, b);
+    renderSplit(a, b, config.owner);
   }
 }
 
-function renderSplit(a, b) {
+function renderSplit(a, b, owner) {
   a.el.classList.add('panel');
   a.el.style.zIndex = 6;
   const badge = document.createElement('span');
@@ -1149,6 +1234,8 @@ function renderSplit(a, b) {
   }
   const wrap = document.createElement('div');
   wrap.className = 'splitwrap';
+  wrap.classList.toggle('portrait', a.h > a.w);
+  if (owner) wrap.dataset.owner = owner;
   const sides = [
     { name: a.machine, ltr: a.letter || '?' },
     { name: b.machine, ltr: b.letter || '?' },
@@ -1172,8 +1259,8 @@ function renderSplit(a, b) {
 }
 // Highlight the half whose machine currently owns (is showing on) the panel.
 function updatePanelOwner() {
-  const owner = sharedLive.owner;
   canvas.querySelectorAll('.splitseg').forEach(seg => {
+    const owner = seg.parentElement.dataset.owner || sharedLive.owner;
     seg.classList.toggle('active', !!owner && seg.dataset.machine === owner);
   });
   renderDock();
@@ -1264,6 +1351,7 @@ function clamp(t) {
 }
 function vOver(a, b) { return Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y); }
 function hOver(a, b) { return Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x); }
+function screensOverlap(a, b) { return hOver(a, b) > 0.5 && vOver(a, b) > 0.5; }
 
 // Snap only nearby edges. Distant drops and disconnected screens stay put.
 function resolveTile(t) {
@@ -1463,7 +1551,7 @@ function renderDock() {
     od.appendChild(lbl);
     for (const m of machines) {
       if (!m.me && m.name !== sharedCfg[0].peer) continue;
-      const active = sharedLive.owner === m.name;
+      const active = sharedCfg.every(panel => (panel.owner || sharedLive.owner) === m.name);
       const b = document.createElement('button');
       b.className = 'dock-btn' + (active ? ' active' : '');
       b.textContent = deviceName(m.name);
@@ -1481,6 +1569,79 @@ function renderDock() {
 const renameDialog = document.getElementById('renameDialog');
 const renameInput = document.getElementById('renameInput');
 let renamingDevice = null;
+
+const preset = Object.fromEntries(['Open', 'Dialog', 'Form', 'Title', 'List', 'ListLabel',
+  'Name', 'NameLabel', 'Panels', 'Apply', 'Save', 'Delete', 'Close', 'Message']
+  .map(key => [key.toLowerCase(), document.getElementById('preset' + key)]));
+let presetSelectors = new Map();
+
+function showPresetDialog() {
+  const labels = lang === 'en'
+    ? ['Screen presets', 'Saved preset', 'Preset name', 'Apply', 'Save', 'Delete', 'Close']
+    : ['Ekran hazır ayarları', 'Kayıtlı hazır ayar', 'Hazır ayar adı', 'Uygula', 'Kaydet', 'Sil', 'Kapat'];
+  ['title', 'listlabel', 'namelabel', 'apply', 'save', 'delete', 'close']
+    .forEach((key, i) => { preset[key].textContent = labels[i]; });
+  preset.list.replaceChildren(new Option(lang === 'en' ? 'New preset' : 'Yeni hazır ayar', ''));
+  for (const saved of lastBuiltState?.shared_presets ?? []) {
+    preset.list.add(new Option(saved.name, saved.name));
+  }
+  loadPresetSelection();
+  preset.dialog.showModal();
+}
+
+function loadPresetSelection() {
+  const saved = (lastBuiltState?.shared_presets ?? []).find(item => item.name === preset.list.value);
+  preset.name.value = saved?.name ?? '';
+  preset.message.textContent = '';
+  preset.save.disabled = false;
+  preset.panels.replaceChildren();
+  presetSelectors = new Map();
+  for (const {a, b, config} of sharedPairs()) {
+    if (!config.key) continue;
+    const label = document.createElement('label');
+    const title = document.createElement('span');
+    title.textContent = a.letter + ' / ' + b.letter;
+    const select = document.createElement('select');
+    for (const machine of [a.machine, b.machine]) select.add(new Option(deviceName(machine), machine));
+    const selected = saved?.owners?.[config.key] ?? config.owner;
+    if ([a.machine, b.machine].includes(selected)) select.value = selected;
+    label.append(title, select);
+    preset.panels.append(label);
+    presetSelectors.set(config.key, select);
+  }
+  const valid = saved && Object.keys(saved.owners).length === presetSelectors.size
+    && [...presetSelectors.keys()].every(key => Object.hasOwn(saved.owners, key));
+  preset.apply.disabled = !valid;
+  preset.delete.disabled = !saved;
+}
+
+async function submitPreset(body) {
+  for (const button of [preset.save, preset.apply, preset.delete]) button.disabled = true;
+  try {
+    const response = await fetch('/api/presets', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+    });
+    if (!response.ok) throw new Error(await response.text());
+    preset.dialog.close();
+    await refreshStateIfChanged();
+  } catch (error) {
+    preset.message.textContent = error.message;
+    preset.save.disabled = false;
+    preset.apply.disabled = !preset.list.value;
+    preset.delete.disabled = !preset.list.value;
+  }
+}
+
+preset.open.addEventListener('click', showPresetDialog);
+preset.close.addEventListener('click', () => preset.dialog.close());
+preset.list.addEventListener('change', loadPresetSelection);
+preset.form.addEventListener('submit', event => {
+  event.preventDefault();
+  submitPreset({action: 'save', name: preset.name.value.trim(),
+    owners: Object.fromEntries([...presetSelectors].map(([key, select]) => [key, select.value]))});
+});
+preset.apply.addEventListener('click', () => submitPreset({action: 'apply', name: preset.list.value}));
+preset.delete.addEventListener('click', () => submitPreset({action: 'delete', name: preset.list.value}));
 
 function deviceName(name) {
   try { return localStorage.getItem('kayiver-device-name:' + name) || name; }
@@ -2201,6 +2362,11 @@ function peerArrangements() {
 }
 
 document.getElementById('save').addEventListener('click', async () => {
+  const visible = mons.filter(tile => tile.el.style.display !== 'none');
+  if (visible.some((tile, i) => visible.slice(i + 1).some(other => screensOverlap(tile, other)))) {
+    setMsg(t('screensOverlap'), 'err');
+    return;
+  }
   const links = currentLinks();
   const body = { links, arrangements: peerArrangements() };
   const r = await fetch('/api/layout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });

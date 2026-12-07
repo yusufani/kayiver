@@ -202,13 +202,13 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::LaunchSession => {
-            #[cfg(target_os = "windows")]
+            #[cfg(all(target_os = "windows", not(feature = "sim")))]
             {
                 platform::launch_in_active_session()?;
                 println!("launched kayiver run in the active session");
                 Ok(())
             }
-            #[cfg(not(target_os = "windows"))]
+            #[cfg(not(all(target_os = "windows", not(feature = "sim"))))]
             {
                 anyhow::bail!("launch-session is Windows-only")
             }

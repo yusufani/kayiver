@@ -14,6 +14,7 @@ pub enum Captured {
     Input(InputEvent),
     OrderedInput {stamp:kayiver_core::motion::Stamp,target:Option<String>,event:InputEvent},
     Motion(crate::platform::navigation::Frame),
+    LocalMousePriority,
     /// The local cursor hit a portal edge. The capture layer has already
     /// flipped itself into forwarding (swallow) mode synchronously, so not a
     /// single event leaks to the local desktop while the router catches up.

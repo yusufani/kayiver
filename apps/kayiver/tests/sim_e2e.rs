@@ -13,7 +13,7 @@
 //!   4. shared-panel ownership must survive a host restart
 //!   5. heavy traffic + geometry churn must never desync the Noise nonce
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -59,6 +59,7 @@ impl Machine {
             .args(["run", "--no-gui"])
             .env("KAYIVER_CONFIG_DIR", &cfg_dir)
             .env("KAYIVER_SIM_CTL", ctl_port.to_string())
+            .env("KAYIVER_SIM_UI", (ctl_port + 10_000).to_string())
             .env("KAYIVER_SIM_MONITORS", monitors)
             .env("KAYIVER_LOGFILE", &log)
             .env("RUST_LOG", "info")
@@ -131,6 +132,16 @@ fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
         std::thread::sleep(Duration::from_millis(100));
     }
     panic!("timed out waiting for: {what}");
+}
+
+fn editor_request(port: u16, method: &str, path: &str, payload: &str) -> (u16, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port + 10_000)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+    write!(stream, "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len()).unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    (head.split_whitespace().nth(1).unwrap().parse().unwrap(), body.into())
 }
 
 fn host_cfg(port: u16) -> String {
@@ -284,6 +295,38 @@ fn cross_diagonally(host: &mut Machine, client: &mut Machine) -> (i64, i64) {
 }
 
 // ------------------------------------------------------------ scenarios ----
+
+#[test]
+fn physical_mouse_pauses_incoming_input_and_resumes_the_same_session() {
+    let (mut host, mut client) = desk("physical-mouse-priority", 28940);
+    give_panel_to_client(&mut host);
+    cross_diagonally(&mut host, &mut client);
+    client.injected();
+
+    host.ctl(serde_json::json!({"op":"input_key","key":4,"pressed":true}));
+    wait_until("remote key is down", Duration::from_secs(2), || {
+        client.injected().iter().any(|e| e["kind"] == "key" && e["pressed"] == true)
+    });
+    client.ctl(serde_json::json!({"op":"local_mouse"}));
+    wait_until("local movement releases remote input", Duration::from_secs(2), || {
+        client.injected().iter().any(|e| e["kind"] == "release_all")
+    });
+
+    for _ in 0..3 {
+        client.ctl(serde_json::json!({"op":"local_mouse"}));
+        host.ctl(serde_json::json!({"op":"input_move","dx":12,"dy":0}));
+        host.ctl(serde_json::json!({"op":"input_wheel","dx":0,"dy":-120}));
+        std::thread::sleep(Duration::from_millis(180));
+        assert!(client.injected().iter().all(|e| e["kind"] != "wheel" && e["kind"] != "mouse_to"));
+    }
+    assert_eq!(client.state()["driven"], true);
+    std::thread::sleep(Duration::from_millis(500));
+    host.ctl(serde_json::json!({"op":"input_wheel","dx":0,"dy":-120}));
+    wait_until("remote input resumes after local mouse stops", Duration::from_secs(2), || {
+        client.injected().iter().any(|e| e["kind"] == "wheel")
+    });
+    assert_eq!(host.state()["forwarding"], true);
+}
 
 #[test]
 fn macos_modifier_snapshots_release_stale_shift_before_remote_scroll() {
@@ -567,6 +610,29 @@ peer_rect = {{ x = {peer_x}, y = 0, w = 1600, h = 1000 }}
     wait_until("ownership returns to the host and releases forwarding", Duration::from_secs(10), || {
         let host_state = host.state();
         host_state["forwarding"] == false && blocked(host_state) == 0 && blocked(client.state()) == SCREENS
+    });
+
+    let (_, state) = editor_request(base + 1, "GET", "/api/state", "");
+    let state: serde_json::Value = serde_json::from_str(&state).unwrap();
+    let panels = state["shared_monitors"].as_array().unwrap();
+    assert_eq!(panels.len(), SCREENS);
+    let owners: std::collections::BTreeMap<_, _> = panels.iter().enumerate().map(|(i, panel)| {
+        (panel["key"].as_str().unwrap(), if i == 1 { "simwin" } else { "simhost" })
+    }).collect();
+    let save = serde_json::json!({"action":"save", "name":"Split", "owners":owners});
+    assert_eq!(editor_request(base + 2, "POST", "/api/presets", &save.to_string()).0, 200);
+    let apply = serde_json::json!({"action":"apply", "name":"Split"});
+    assert_eq!(editor_request(base + 2, "POST", "/api/presets", &apply.to_string()).0, 200);
+    wait_until("each desk blocks only the other owner's screens", Duration::from_secs(5), || {
+        let h = host.state();
+        let c = client.state();
+        h["blocked_panels"] == serde_json::json!([{"x":1280,"y":0,"w":1280,"h":800}])
+            && blocked(c) == SCREENS - 1
+    });
+    wait_until("client menu marks the preset active", Duration::from_secs(5), || {
+        let (_, body) = editor_request(base + 2, "GET", "/api/presets", "");
+        let menu: serde_json::Value = serde_json::from_str(&body).unwrap();
+        menu == serde_json::json!([{"name":"Split","active":true}])
     });
 }
 

@@ -78,6 +78,8 @@ pub struct Config {
     /// More panels on the same physical KVM switch as the primary panel.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_monitor_pairs: Vec<SharedMonitor>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shared_presets: Vec<SharedPreset>,
     #[serde(default)]
     pub remote: RemoteApi,
     /// How long the cursor must rest against a portal edge before it crosses to
@@ -187,6 +189,22 @@ pub struct SharedMonitor {
     pub last_owner: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedPreset {
+    pub name: String,
+    pub owners: std::collections::BTreeMap<String, String>,
+}
+
+impl SharedMonitor {
+    pub fn preset_key(&self, peer: &str) -> String {
+        let endpoint = |id: Option<&str>, rect: Option<crate::proto::Rect>| {
+            id.map(|id| format!("id:{id}")).unwrap_or_else(|| format!("rect:{rect:?}"))
+        };
+        let local = endpoint(self.local_id.as_deref(), self.local_rect);
+        let remote = endpoint(self.peer_id.as_deref(), self.peer_rect);
+        format!("{}:{peer}{}:{local}{remote}", peer.len(), local.len())
+    }
+}
 /// Per-modifier targets for the Mac→Windows remap.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct WinModifiers {
@@ -272,6 +290,7 @@ impl Default for Config {
             layout: Layout::default(),
             shared_monitor: SharedMonitor::default(),
             shared_monitor_pairs: Vec::new(),
+            shared_presets: Vec::new(),
             remote: RemoteApi::default(),
             edge_dwell_ms: 0,
             corner_barrier_px: 0,
@@ -373,6 +392,7 @@ mod tests {
             },
             shared_monitor: SharedMonitor::default(),
             shared_monitor_pairs: Vec::new(),
+            shared_presets: Vec::new(),
             remote: RemoteApi::default(),
             edge_dwell_ms: 0,
             corner_barrier_px: 0,
